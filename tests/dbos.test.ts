@@ -1047,6 +1047,22 @@ class TimeoutTestClass {
   static async recvTimeoutWorkflow() {
     return DBOS.recv(undefined, 0);
   }
+
+  @DBOS.step()
+  static async afterStep() {
+    return Promise.resolve('after');
+  }
+
+  @DBOS.workflow()
+  static async zeroTimeoutWaitsWorkflow() {
+    await DBOS.recv('go', 60);
+    return [
+      await DBOS.recv<string>('data', 0),
+      await DBOS.recv<string>('data', 0),
+      await DBOS.getEvent<string>(DBOS.workflowID!, 'key', 0),
+      await TimeoutTestClass.afterStep(),
+    ];
+  }
 }
 
 describe('timeout-tests', () => {
@@ -1080,6 +1096,29 @@ describe('timeout-tests', () => {
 
     const forkedHandle = await DBOS.forkWorkflow(handle.workflowID, 5);
     expect(await forkedHandle.getResult()).toBeNull();
+  });
+
+  test('zero-timeout-waits-record-no-sleep', async () => {
+    // recv and getEvent with no timeout poll once: they record no DBOS.sleep, but still reserve its ID, so later steps keep theirs.
+    const handle = await DBOS.startWorkflow(TimeoutTestClass).zeroTimeoutWaitsWorkflow();
+    await DBOS.send(handle.workflowID, 'hello', 'data');
+    await DBOS.send(handle.workflowID, null, 'go');
+    expect(await handle.getResult()).toEqual(['hello', null, null, 'after']);
+
+    const steps = (await DBOS.listWorkflowSteps(handle.workflowID))!.map((s) => [s.functionID, s.name]);
+    const first = steps[0][0] as number;
+    expect(steps).toEqual([
+      [first, 'DBOS.recv'],
+      [first + 1, 'DBOS.sleep'],
+      [first + 2, 'DBOS.recv'],
+      [first + 4, 'DBOS.recv'],
+      [first + 6, 'DBOS.getEvent'],
+      [first + 8, 'afterStep'],
+    ]);
+
+    // Replay returns the recorded results.
+    const forkedHandle = await DBOS.forkWorkflow(handle.workflowID, first + 8);
+    expect(await forkedHandle.getResult()).toEqual(['hello', null, null, 'after']);
   });
 });
 

@@ -1,5 +1,11 @@
 import { DBOS } from '../src/';
-import { generateDBOSTestConfig, reexecuteWorkflowById, setUpDBOSTestSysDb, testUnlessSharded } from './helpers';
+import {
+  generateDBOSTestConfig,
+  reexecuteWorkflowById,
+  retryUntilSuccess,
+  setUpDBOSTestSysDb,
+  testUnlessSharded,
+} from './helpers';
 import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
 import { PortableWorkflowError } from '../schemas/system_db_schema';
 import { randomUUID } from 'node:crypto';
@@ -15,6 +21,12 @@ import {
 import { deserializeValue, serializeValue } from '../src/serialization';
 import { DBOS_STREAM_CLOSED_SENTINEL, DBOS_STREAMS_CHANNEL } from '../src/system_database';
 import { DBOSWorkflowCancelledError } from '../src/error';
+
+type NotifierInternals = {
+  pendingNotifications: Map<string, Set<string>>;
+  flushNotifications: () => Promise<void>;
+  signalNotification: (channel: string, payload: string) => void;
+};
 
 describe('dbos-streaming-tests', () => {
   let config: DBOSConfig;
@@ -876,14 +888,11 @@ describe('dbos-streaming-tests', () => {
     // An exception escaping a flush must not kill the notifier loop; it logs, backs off, and resumes delivering.
     await DBOS.launch();
     const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
-    const internals = sysdb as unknown as {
-      pendingNotifications: Map<string, Set<string>>;
-      flushNotifications: () => Promise<void>;
-    };
+    const internals = sysdb as unknown as NotifierInternals;
     const realFlush = internals.flushNotifications.bind(sysdb);
     let raised = false;
     internals.flushNotifications = async () => {
-      // Raise once (even on an empty batch) to simulate an unexpected error; then behave normally.
+      // Raise once, before the batch is taken from the buffer, so the signaled payload stays pending.
       if (!raised) {
         raised = true;
         throw new Error('simulated flush failure');
@@ -892,13 +901,6 @@ describe('dbos-streaming-tests', () => {
     };
 
     try {
-      // Wait until the running notifier loop has hit the injected failure.
-      for (let i = 0; i < 200 && !raised; i++) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      expect(raised).toBe(true);
-
-      // The loop must survive and still deliver a subsequently signaled stream; it backs off ~1s after the error, so allow generous time.
       const goodWf = randomUUID();
       const goodKey = 'post_error';
       let fired = false;
@@ -906,16 +908,13 @@ describe('dbos-streaming-tests', () => {
         fired = true;
       });
       try {
-        let batch = internals.pendingNotifications.get(DBOS_STREAMS_CHANNEL);
-        if (!batch) {
-          batch = new Set();
-          internals.pendingNotifications.set(DBOS_STREAMS_CHANNEL, batch);
-        }
-        batch.add(`${goodWf}::${goodKey}`);
+        internals.signalNotification(DBOS_STREAMS_CHANNEL, `${goodWf}::${goodKey}`);
+        // The notifier backs off ~1s after the failure, then retries the pending payload.
         for (let i = 0; i < 200 && !fired; i++) {
           await new Promise((r) => setTimeout(r, 50));
         }
         expect(fired).toBe(true);
+        expect(raised).toBe(true);
       } finally {
         sysdb.streamsMap.deregisterCallback(cbr);
       }
@@ -923,6 +922,143 @@ describe('dbos-streaming-tests', () => {
       internals.flushNotifications = realFlush;
     }
   });
+
+  // Tests LISTEN/NOTIFY wakeups, which a sharded system database replaces with polling.
+  testUnlessSharded('stream-notifier-waits-for-work', async () => {
+    // The notifier does not flush while idle, and a signal wakes it to push.
+    await DBOS.launch();
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const internals = sysdb as unknown as NotifierInternals;
+    const realFlush = internals.flushNotifications.bind(sysdb);
+    let flushes = 0;
+    internals.flushNotifications = async () => {
+      flushes++;
+      return realFlush();
+    };
+    try {
+      // Twenty 10ms coalescing intervals.
+      await new Promise((r) => setTimeout(r, 200));
+      expect(flushes).toBe(0);
+
+      const wfid = randomUUID();
+      let fired = false;
+      const cbr = sysdb.streamsMap.registerCallback(`${wfid}::key`, () => {
+        fired = true;
+      });
+      try {
+        internals.signalNotification(DBOS_STREAMS_CHANNEL, `${wfid}::key`);
+        for (let i = 0; i < 200 && !fired; i++) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(fired).toBe(true);
+        expect(flushes).toBe(1);
+      } finally {
+        sysdb.streamsMap.deregisterCallback(cbr);
+      }
+    } finally {
+      internals.flushNotifications = realFlush;
+    }
+  });
+
+  // Tests LISTEN/NOTIFY wakeups, which a sharded system database replaces with polling.
+  testUnlessSharded.each([false, true])('stream-notifier-stops-promptly (pending: %s)', async (pending) => {
+    // Shutdown wakes the notifier out of its idle wait or a long coalescing wait, and it flushes what is pending on the way out.
+    await DBOS.launch();
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const internals = sysdb as unknown as NotifierInternals & { notificationCoalesceMs: number };
+    internals.notificationCoalesceMs = 30000;
+    const realFlush = internals.flushNotifications.bind(sysdb);
+    const flushed: string[] = [];
+    internals.flushNotifications = async () => {
+      for (const batch of internals.pendingNotifications.values()) flushed.push(...batch);
+      return realFlush();
+    };
+    const payload = `${randomUUID()}::shutdown`;
+    if (pending) internals.signalNotification(DBOS_STREAMS_CHANNEL, payload);
+    // Let the notifier settle into its wait.
+    await new Promise((r) => setTimeout(r, 100));
+    const start = Date.now();
+    await DBOS.shutdown();
+    expect(Date.now() - start).toBeLessThan(10000);
+    expect(flushed).toEqual(pending ? [payload] : []);
+  });
+
+  // Tests a Postgres lock order; a sharded system database writes through its router instead.
+  testUnlessSharded.each(['workflow', 'step'])(
+    'stream-write-inserts-before-taking-owner-lock (%s)',
+    async (writerKind) => {
+      // A stream write holds its new row before it waits on the workflow row's lock, the order the workflow-level writes lock in, so concurrent writers cannot deadlock.
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => (markStarted = resolve));
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const writeStep = DBOS.registerStep(
+        async () => {
+          markStarted();
+          await released;
+          await DBOS.writeStream('k', 'v');
+        },
+        { name: `lock-order-step-${writerKind}` },
+      );
+      const writer = DBOS.registerWorkflow(
+        async () => {
+          if (writerKind === 'step') {
+            await writeStep();
+            return;
+          }
+          markStarted();
+          await released;
+          await DBOS.writeStream('k', 'v');
+        },
+        { name: `lock-order-writer-${writerKind}` },
+      );
+      await DBOS.launch();
+
+      const wfid = randomUUID();
+      const handle = await DBOS.startWorkflow(writer, { workflowID: wfid })();
+      await started;
+      const pool = DBOSExecutor.globalInstance!.systemDatabase.pool;
+      const holder = await pool.connect();
+      try {
+        await holder.query('BEGIN');
+        const { rows } = await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        await holder.query('SELECT owner_xid FROM dbos.workflow_status WHERE workflow_uuid = $1 FOR NO KEY UPDATE', [
+          wfid,
+        ]);
+        release();
+        // Blocked by the holder specifically: tests running alongside wait on locks too.
+        await retryUntilSuccess(async () => {
+          const waiting = await pool.query<{ n: string }>(
+            'SELECT count(*) AS n FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))',
+            [rows[0].pid],
+          );
+          expect(Number(waiting.rows[0].n)).toBeGreaterThan(0);
+        });
+        // The writer's uncommitted row at offset 0 blocks a second insert there.
+        const probe = await pool.connect();
+        try {
+          await probe.query('BEGIN');
+          await probe.query(`SET LOCAL lock_timeout = '200ms'`);
+          await expect(
+            probe.query(
+              `INSERT INTO dbos.streams (workflow_uuid, key, value, "offset", function_id) VALUES ($1, 'k', 'probe', 0, 999)`,
+              [wfid],
+            ),
+          ).rejects.toThrow(/lock timeout/);
+          await probe.query('ROLLBACK');
+        } finally {
+          probe.release();
+        }
+        await holder.query('ROLLBACK');
+      } finally {
+        holder.release();
+      }
+      await handle.getResult();
+      const values: unknown[] = [];
+      for await (const value of DBOS.readStream(wfid, 'k')) values.push(value);
+      expect(values).toEqual(['v']);
+    },
+  );
 
   test('event-notifier-delivers-without-workflow-events-trigger', async () => {
     // The per-row workflow_events trigger is dropped; assert it's gone and that the coalescing notifier still wakes a blocked getEvent well under the 10s event poll.

@@ -922,6 +922,8 @@ class WFQueueRunner {
     // Each scope dequeues independently; a sharded system database has one per shard key with work.
     let scopes: (string | undefined)[];
     let isLatestVersion: boolean | undefined = undefined;
+    // A full worker would claim nothing, so it skips looking for work.
+    if (workerBudget(queue, workerLoad()) <= 0) return contentionDetected;
     try {
       scopes = await sysdb.dequeueScopes(queue.name);
       // A sharded database keeps the version row under another key, so read it once per poll outside the claims.

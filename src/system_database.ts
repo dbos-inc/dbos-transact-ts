@@ -1127,8 +1127,10 @@ export class SystemDatabase {
   // Coalesced NOTIFY payloads keyed by channel, flushed by the notifier loop; soft-private so tests can drive a flush.
   private pendingNotifications: Map<string, Set<string>> = new Map();
   #notifierActive: boolean = false;
-  // Wakes the notifier out of its coalescing sleep so shutdown flushes promptly.
+  // Wakes the notifier out of its idle wait or coalescing sleep so shutdown flushes promptly.
   #notifierWake: (() => void) | null = null;
+  // Wakes the notifier out of its idle wait only, so later signals do not extend the coalescing sleep.
+  #notifierIdleWake: (() => void) | null = null;
   // The notifier loop's completion, awaited on destroy so a final flush precedes closing the pool.
   #notifierLoop: Promise<void> | undefined = undefined;
 
@@ -1575,9 +1577,21 @@ export class SystemDatabase {
     return this.#cockroach;
   }
 
-  /** Scopes a queue's workers dequeue from in turn; one unkeyed scope unless sharded. */
-  dequeueScopes(_queueName: string): Promise<(string | undefined)[]> {
-    return Promise.resolve([undefined]);
+  /** Scopes a queue's workers dequeue from in turn: one unkeyed scope unless sharded, none while nothing is enqueued. */
+  async dequeueScopes(queueName: string): Promise<(string | undefined)[]> {
+    // Every dequeue claims only rows matching this, so no row means nothing to claim and the poll skips the dequeue.
+    const params: unknown[] = [queueName, StatusString.ENQUEUED];
+    const { rows } = await this.pool.query(
+      `SELECT 1
+       FROM "${this.schemaName}".workflow_status
+       WHERE queue_name = $1 AND status = $2 AND status IN ('ENQUEUED', 'PENDING')
+         AND ${this.appNameFilter('application_name', this.appName, params)}
+       -- Index order keeps the probe on idx_workflow_status_in_flight_v2; a bare LIMIT 1 can bet on a sequential scan.
+       ORDER BY priority ASC, created_at ASC
+       LIMIT 1`,
+      params,
+    );
+    return rows.length > 0 ? [undefined] : [];
   }
 
   /** Whether a dequeue failed because another worker holds the rows it needs. */
@@ -4062,6 +4076,10 @@ export class SystemDatabase {
   ): Promise<{ serializedValue: string | null; serialization: string | null }> {
     topic = topic ?? this.nullTopic;
     const startTime = Date.now();
+    // A recv that does not wait skips its wait and sleep: the consume replays, reads the message itself, and the sleep's ID stays reserved.
+    if (timeoutSeconds !== undefined && timeoutSeconds <= 0) {
+      return await this.recvConsume(workflowID, functionID, topic, startTime);
+    }
     // First, check for previous executions.
     const res = await this.getOperationResultAndThrowIfCancelled(workflowID, functionID);
     if (res) {
@@ -4077,7 +4095,7 @@ export class SystemDatabase {
 
     // Record the durable timeout deadline once before polling. durableSleepInternal persists it on the
     // first call and reads back the same value on recovery, so it never changes across iterations.
-    if (timeoutms) {
+    if (timeoutms !== undefined && timeoutms > 0) {
       finishTime = await this.durableSleepInternal(workflowID, timeoutFunctionID, timeoutms);
     }
 
@@ -4246,7 +4264,7 @@ export class SystemDatabase {
       await client.query('COMMIT');
       // Notify only after commit, so a woken getEvent sees the value.
       if (didWrite) {
-        this.#signalNotification(DBOS_WORKFLOW_EVENTS_CHANNEL, `${workflowID}::${key}`);
+        this.signalNotification(DBOS_WORKFLOW_EVENTS_CHANNEL, `${workflowID}::${key}`);
       }
     } catch (e) {
       this.logger.error(e);
@@ -4296,11 +4314,34 @@ export class SystemDatabase {
     const timeoutms = timeoutSeconds !== undefined ? timeoutSeconds * 1000 : undefined;
     let finishTime = timeoutms !== undefined ? Date.now() + timeoutms : undefined;
     const pollIntervalMs = pollingIntervalMs ?? this.dbPollingIntervalEventMs;
+    const readEvent = async () => {
+      const params: unknown[] = [key];
+      const target = this.wf(undefined, workflowID, params);
+      return (
+        await this.#pollWithLimiter(() =>
+          this.pool.query<workflow_events>(
+            `SELECT key, value, serialization
+             FROM "${this.schemaName}".workflow_events
+             WHERE ${target} AND key=$1;`,
+            params,
+          ),
+        )
+      ).rows;
+    };
+
+    // A getEvent that does not wait reads once: no listener, no wait loop, no sleep (its ID stays reserved).
+    if (timeoutms !== undefined && timeoutms <= 0) {
+      const rows = await readEvent();
+      if (rows.length > 0) {
+        value = rows[0].value;
+        valueSer = rows[0].serialization;
+      }
+    }
 
     // If we have a callerWorkflow, we want a durable sleep, otherwise, not. Record the durable
     // timeout deadline once before polling. durableSleepInternal persists it on the first call and reads
     // back the same value on recovery, so it never changes across iterations.
-    if (callerWorkflow && timeoutms) {
+    if (callerWorkflow && timeoutms !== undefined && timeoutms > 0) {
       finishTime = await this.durableSleepInternal(
         callerWorkflow.workflowID,
         callerWorkflow.timeoutFunctionID ?? -1,
@@ -4310,7 +4351,7 @@ export class SystemDatabase {
 
     // Register the key with the global notifications listener first... we do not want to look in the DB first
     //  or that would cause a timing hole.
-    while (true) {
+    while (timeoutms === undefined || timeoutms > 0) {
       let resolveNotification: () => void;
       const valuePromise = new Promise<void>((resolve) => {
         resolveNotification = resolve;
@@ -4320,18 +4361,7 @@ export class SystemDatabase {
       try {
         if (callerWorkflow?.workflowID) await this.checkIfCanceledLimited(callerWorkflow?.workflowID);
         // Check if the key is already in the DB, then wait for the notification if it isn't.
-        const params: unknown[] = [key];
-        const target = this.wf(undefined, workflowID, params);
-        const initRecvRows = (
-          await this.#pollWithLimiter(() =>
-            this.pool.query<workflow_events>(
-              `SELECT key, value, serialization
-             FROM "${this.schemaName}".workflow_events
-             WHERE ${target} AND key=$1;`,
-              params,
-            ),
-          )
-        ).rows;
+        const initRecvRows = await readEvent();
 
         if (initRecvRows.length > 0) {
           value = initRecvRows[0].value;
@@ -4388,26 +4418,27 @@ export class SystemDatabase {
     try {
       while (true) {
         try {
-          await this.inTransaction(client, async () => {
-            // Derives the first unused offset inside the insert; two writers can still pick the same one.
-            await this.#insertStreamValue(client, workflowID, functionID, key, serializedValue, serialization);
-            // After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
-            if (ownerXid !== undefined) {
-              await this.checkOwner(client, workflowID, ownerXid);
-            }
-          });
+          const write = () =>
+            this.#writeStreamValue(client, workflowID, functionID, key, serializedValue, serialization, ownerXid);
+          // Without an owner the write is one insert, its own transaction; an owner check must roll the insert back.
+          if (ownerXid !== undefined) {
+            await this.inTransaction(client, write);
+          } else {
+            await write();
+          }
         } catch (e) {
           // Only an offset conflict resolves on retry; anything else would spin forever.
-          // 23505 means the rival writer committed, so an immediate retry sees its offset.
           if (isPgDatabaseError(e) && e.code === '23505') {
             this.logger.debug(`Stream offset conflict for workflow ${workflowID}, key ${key}; retrying`);
+            // The rival writer committed, so a retry sees its offset; a short random wait keeps losers from colliding again.
+            await sleepms(Math.random() * 5);
             continue;
           }
           if (!(e instanceof DBOSWorkflowConflictError)) this.logger.error(e);
           throw e;
         }
         // Notify only after commit, so a woken reader sees the value.
-        this.#signalNotification(DBOS_STREAMS_CHANNEL, `${workflowID}::${key}`);
+        this.signalNotification(DBOS_STREAMS_CHANNEL, `${workflowID}::${key}`);
         return;
       }
     } finally {
@@ -4424,6 +4455,7 @@ export class SystemDatabase {
     serialization: string | null,
     functionName: string,
   ): Promise<void> {
+    const ownerXid = currentOwnerXid(workflowID);
     const client: PoolClient = await this.connect();
     try {
       while (true) {
@@ -4431,12 +4463,31 @@ export class SystemDatabase {
         let didWrite = false;
         try {
           await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-          await this.#runAndRecordResult(client, functionName, workflowID, functionID, async () => {
-            // Derives the first unused offset inside the insert; two writers can still pick the same one.
-            await this.#insertStreamValue(client, workflowID, functionID, key, serializedValue, serialization);
+          const startTime = Date.now();
+          const recorded = await this.#getOperationResultAndThrowIfCancelled(client, workflowID, functionID);
+          if (recorded !== undefined) {
+            if (recorded.functionName !== functionName) {
+              throw new DBOSUnexpectedStepError(workflowID, functionID, functionName, recorded.functionName!);
+            }
+            if (recorded.error) {
+              throw await deserializeResError(recorded.error, recorded.serialization ?? null, this.serializer);
+            }
+          } else {
+            await this.#writeStreamValue(
+              client,
+              workflowID,
+              functionID,
+              key,
+              serializedValue,
+              serialization,
+              ownerXid,
+              {
+                functionName,
+                startTime,
+              },
+            );
             didWrite = true;
-            return undefined;
-          });
+          }
           await client.query('COMMIT');
         } catch (e) {
           // Only an offset conflict resolves on retry; anything else would spin forever.
@@ -4447,13 +4498,15 @@ export class SystemDatabase {
           await client.query('ROLLBACK');
           if (offsetConflict) {
             this.logger.debug(`Stream offset conflict for workflow ${workflowID}, key ${key}; retrying`);
+            // Waits once the conflicting transaction has rolled back; see writeStreamFromStep.
+            await sleepms(Math.random() * 5);
             continue;
           }
           throw e;
         }
         // Notify only after commit, so a woken reader sees the value.
         if (didWrite) {
-          this.#signalNotification(DBOS_STREAMS_CHANNEL, `${workflowID}::${key}`);
+          this.signalNotification(DBOS_STREAMS_CHANNEL, `${workflowID}::${key}`);
         }
         return;
       }
@@ -4462,24 +4515,91 @@ export class SystemDatabase {
     }
   }
 
-  /** Append a value to a stream, at the first unused offset, derived inside the insert. */
-  async #insertStreamValue(
+  /**
+   * Append a stream value at the first unused offset, check `ownerXid` still owns the workflow, and record `step` if given.
+   * With an owner on an unsharded database, one statement does all three; the caller supplies the transaction.
+   */
+  async #writeStreamValue(
     client: PoolClient,
     workflowID: string,
     functionID: number,
     key: string,
     serializedValue: string,
     serialization: string | null,
+    ownerXid: string | undefined,
+    step?: { functionName: string; startTime: number },
   ): Promise<void> {
     const params: unknown[] = [key, serializedValue, functionID, serialization, workflowID];
     const keyColumns = this.wfColumns(workflowID, params);
-    await client.query(
-      `INSERT INTO "${this.schemaName}".streams (${keyColumns.map(([c]) => `${c}, `).join('')}workflow_uuid, key, value, "offset", function_id, serialization)
+    // Derives the first unused offset inside the insert; two writers can still pick the same one.
+    const insert = `INSERT INTO "${this.schemaName}".streams (${keyColumns.map(([c]) => `${c}, `).join('')}workflow_uuid, key, value, "offset", function_id, serialization)
        SELECT ${keyColumns.map(([, e]) => `${e}, `).join('')}$5::text, $1::text, $2::text, COALESCE(MAX(s."offset"), -1) + 1, $3::int, $4::text
        FROM "${this.schemaName}".streams s
-       WHERE ${this.wf('s', workflowID, params)} AND s.key = $1`,
+       WHERE ${this.wf('s', workflowID, params)} AND s.key = $1`;
+    const completedAt = Date.now();
+    // A sharded database's router takes plain statements, and no owner means no lock.
+    if (this.sharded || ownerXid === undefined) {
+      await client.query(insert, params);
+      // After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
+      if (step !== undefined) {
+        await this.recordOperationResultInternal(
+          client,
+          workflowID,
+          functionID,
+          step.functionName,
+          true,
+          step.startTime,
+          completedAt,
+          { output: undefined, serialization: DBOSPortableJSON.name() },
+        );
+      } else if (ownerXid !== undefined) {
+        await this.checkOwner(client, workflowID, ownerXid);
+      }
+      return;
+    }
+
+    // Each CTE runs after the one it tests, so the insert precedes the owner lock, as above; the lock holds to commit.
+    let stepped = '';
+    if (step !== undefined) {
+      params.push(
+        ownerXid,
+        step.functionName,
+        step.startTime,
+        completedAt,
+        DBOSPortableJSON.name(),
+        this.appName ?? null,
+      );
+      const n = params.length;
+      const owner = `$${n - 5}`;
+      stepped = `, stepped AS (
+         INSERT INTO "${this.schemaName}".operation_outputs
+           (workflow_uuid, function_id, function_name, started_at_epoch_ms, completed_at_epoch_ms, serialization, application_name, retention_timestamp)
+         SELECT $5::text, $3::int, $${n - 4}::text, $${n - 3}::bigint, $${n - 2}::bigint, $${n - 1}::text, $${n}::text,
+                (EXTRACT(EPOCH FROM now()) * 1000)::bigint
+         WHERE EXISTS (SELECT 1 FROM locked WHERE owner_xid = ${owner}::text)
+         ON CONFLICT (${this.keyConflict('workflow_uuid', 'function_id')}) DO UPDATE
+         SET completed_at_epoch_ms = operation_outputs.completed_at_epoch_ms
+         RETURNING completed_at_epoch_ms
+       )`;
+    }
+    const { rows } = await client.query<{ owner_xid: string | null; completed_at: string | number | null }>(
+      `WITH inserted AS (${insert} RETURNING 1)
+       , locked AS (
+         SELECT owner_xid FROM "${this.schemaName}".workflow_status
+         WHERE ${this.wf(undefined, workflowID, params)} AND EXISTS (SELECT 1 FROM inserted)
+         FOR NO KEY UPDATE
+       )${stepped}
+       SELECT (SELECT owner_xid FROM locked) AS owner_xid${step !== undefined ? ', (SELECT completed_at_epoch_ms FROM stepped) AS completed_at' : ''}`,
       params,
     );
+    // Thrown inside the transaction, so the stream row rolls back with it.
+    if (rows[0]?.owner_xid !== ownerXid) {
+      throw new DBOSWorkflowConflictError(workflowID);
+    }
+    // A row already there with another completion time is this execution's own doing, so it is nondeterminism.
+    if (step !== undefined && (rows[0].completed_at === null || Number(rows[0].completed_at) !== completedAt)) {
+      throw new DBOSStepNondeterminismError(workflowID, functionID);
+    }
   }
 
   async closeStreamFromWorkflow(workflowID: string, functionID: number, key: string): Promise<void> {
@@ -4541,8 +4661,8 @@ export class SystemDatabase {
     return { status: row.status, value: { serializedValue: row.value as string, serialization: row.serialization } };
   }
 
-  #signalNotification(channel: string, payload: string): void {
-    // Coalesce a wakeup on `channel` for `payload`; no-op without LISTEN/NOTIFY (clients, CockroachDB), which poll.
+  private signalNotification(channel: string, payload: string): void {
+    // Coalesce a wakeup on `channel` for `payload`; no-op without LISTEN/NOTIFY (clients, CockroachDB), which poll. Soft-private so tests can drive it.
     if (!this.shouldUseDBNotifications) {
       return;
     }
@@ -4552,11 +4672,30 @@ export class SystemDatabase {
       this.pendingNotifications.set(channel, batch);
     }
     batch.add(payload);
+    this.#notifierIdleWake?.();
   }
 
-  // Periodically flush coalesced notifications across all channels, keeping the notifying commit off the write path.
+  #hasPendingNotifications(): boolean {
+    for (const batch of this.pendingNotifications.values()) {
+      if (batch.size > 0) return true;
+    }
+    return false;
+  }
+
+  // Flush coalesced notifications once work arrives, keeping the notifying commit off the write path.
   async #runNotifier(): Promise<void> {
     while (this.#notifierActive) {
+      if (!this.#hasPendingNotifications()) {
+        // Idle until a signal or shutdown: the check and the wake's install run with no await between, so no signal is missed.
+        await new Promise<void>((resolve) => {
+          this.#notifierIdleWake = resolve;
+          this.#notifierWake = resolve;
+        });
+        this.#notifierIdleWake = null;
+        this.#notifierWake = null;
+        continue;
+      }
+      // A fixed coalescing deadline from the first pending signal.
       const { promise, cancel } = cancellableSleep(this.notificationCoalesceMs);
       this.#notifierWake = cancel;
       await promise;
@@ -4585,14 +4724,7 @@ export class SystemDatabase {
 
   // Emit one notifying transaction per channel for all pending payloads; drop a channel's batch on failure. Soft-private so tests can drive it.
   async flushNotifications(): Promise<void> {
-    let hasPending = false;
-    for (const batch of this.pendingNotifications.values()) {
-      if (batch.size > 0) {
-        hasPending = true;
-        break;
-      }
-    }
-    if (!hasPending) {
+    if (!this.#hasPendingNotifications()) {
       return;
     }
     // Grab and clear atomically (no await between), so writes during the flush start the next batch.
@@ -5042,6 +5174,8 @@ export class SystemDatabase {
            FROM "${this.schemaName}".workflow_status
            WHERE ${scope} AND queue_name = $1 AND status = $${pending}
              AND queue_partition_key IS NOT NULL AND queue_partition_key = ${pk}
+           -- OFFSET 0 keeps this one index probe per partition: pulled up into an anti join, Postgres may hash every PENDING row of the queue.
+           OFFSET 0
          )`;
 
       // This worker's own budget bounds the sweep alongside the cap.
@@ -6459,17 +6593,24 @@ export class SystemDatabase {
     workflowID: string,
     functionID: number,
   ): Promise<SystemDatabaseStoredResult | undefined> {
-    await this.#checkIfCanceled(client, workflowID);
-
-    const childKey = this.keyColumn(undefined, 'child_shard_key');
+    const childKey = this.keyColumn('oo', 'child_shard_key');
     const params: unknown[] = [functionID];
-    const { rows } = await client.query<operation_outputs & ShardKeyColumns>(
-      `SELECT output, error, child_workflow_id, function_name, serialization${childKey !== undefined ? `, ${childKey}` : ''}
-       FROM "${this.schemaName}".operation_outputs
-      WHERE ${this.wf(undefined, workflowID, params)} AND function_id=$1`,
+    // The status and the recorded step in one statement; LEFT JOIN so the status comes back even when the step is not recorded.
+    const { rows } = await client.query<
+      Omit<operation_outputs, 'function_name'> & ShardKeyColumns & { status: string; function_name: string | null }
+    >(
+      `SELECT ws.status, oo.output, oo.error, oo.child_workflow_id, oo.function_name, oo.serialization${childKey !== undefined ? `, ${childKey}` : ''}
+       FROM "${this.schemaName}".workflow_status ws
+       LEFT OUTER JOIN "${this.schemaName}".operation_outputs oo
+         ON ${this.wfJoin('oo', 'ws')} AND oo.function_id = $1
+       WHERE ${this.wf('ws', workflowID, params)}`,
       params,
     );
-    if (rows.length === 0) {
+    if (rows[0]?.status === StatusString.CANCELLED) {
+      throw new DBOSWorkflowCancelledError(workflowID);
+    }
+    // function_name is non-nullable, so NULL means no step is recorded.
+    if (rows.length === 0 || rows[0].function_name === null) {
       return undefined;
     } else {
       return {
