@@ -4398,9 +4398,9 @@ export class SystemDatabase {
           });
         } catch (e) {
           // Only an offset conflict resolves on retry; anything else would spin forever.
+          // 23505 means the rival writer committed, so an immediate retry sees its offset.
           if (isPgDatabaseError(e) && e.code === '23505') {
-            this.logger.warn(`Stream offset conflict for workflow ${workflowID}, key ${key}; retrying`);
-            await sleepms(100);
+            this.logger.debug(`Stream offset conflict for workflow ${workflowID}, key ${key}; retrying`);
             continue;
           }
           if (!(e instanceof DBOSWorkflowConflictError)) this.logger.error(e);
@@ -4443,11 +4443,10 @@ export class SystemDatabase {
           const offsetConflict = isPgDatabaseError(e) && e.code === '23505';
           // Log before touching the connection again: a failing ROLLBACK is what would propagate.
           if (!offsetConflict) this.logger.error(e);
-          // Roll back before waiting, so a retry does not hold an aborted transaction open.
+          // Roll back before retrying, so a retry does not reuse an aborted transaction.
           await client.query('ROLLBACK');
           if (offsetConflict) {
-            this.logger.warn(`Stream offset conflict for workflow ${workflowID}, key ${key}; retrying`);
-            await sleepms(100);
+            this.logger.debug(`Stream offset conflict for workflow ${workflowID}, key ${key}; retrying`);
             continue;
           }
           throw e;
