@@ -2566,6 +2566,82 @@ export class SystemDatabase {
     });
   }
 
+  /**
+   * Checkpoint a failed attempt of a durably retried step and its backoff sleep, in one transaction.
+   * The attempt's error goes at `functionID`; the `DBOS.sleep` row at `functionID + 1` marks the attempt as retried,
+   * and holds the end of the backoff wait. Returns that end time, in epoch ms.
+   */
+  async recordStepRetry(
+    workflowID: string,
+    functionID: number,
+    functionName: string,
+    startTimeEpochMs: number,
+    error: { error: string | null; serialization: string | null },
+    sleepMS: number,
+  ): Promise<number> {
+    // Fixed before the retried write, so a retry after an unconfirmed commit writes the same rows.
+    const completedAtMs = Date.now();
+    // Integral, as completed_at_epoch_ms is BIGINT.
+    const endTimeMs = completedAtMs + Math.ceil(sleepMS);
+    await this.recordStepRetryRows(
+      workflowID,
+      functionID,
+      functionName,
+      startTimeEpochMs,
+      completedAtMs,
+      endTimeMs,
+      error,
+    );
+    return endTimeMs;
+  }
+
+  @dbRetry()
+  private async recordStepRetryRows(
+    workflowID: string,
+    functionID: number,
+    functionName: string,
+    startTimeEpochMs: number,
+    completedAtMs: number,
+    endTimeMs: number,
+    error: { error: string | null; serialization: string | null },
+  ): Promise<void> {
+    await this.ownKey(workflowID, undefined, async () => {
+      const client = await this.connect();
+      try {
+        await this.inTransaction(client, async () => {
+          await this.recordOperationResultInternal(
+            client,
+            workflowID,
+            functionID,
+            functionName,
+            true,
+            startTimeEpochMs,
+            completedAtMs,
+            error,
+          );
+          // The first write checked ownership, and its row lock holds until commit.
+          await this.recordOperationResultInternal(
+            client,
+            workflowID,
+            functionID + 1,
+            DBOS_FUNCNAME_SLEEP,
+            true,
+            completedAtMs,
+            endTimeMs,
+            {
+              output: DBOSPortableJSON.stringify(endTimeMs),
+              serialization: DBOSPortableJSON.name(),
+              ownerChecked: true,
+            },
+          );
+        });
+      } finally {
+        client.release();
+      }
+      await debugTriggerPoint(DEBUG_TRIGGER_STEP_COMMIT);
+    });
+  }
+
   /** Checkpoint an operation's failure so a replay re-throws it instead of re-running. */
   async recordOperationError(
     workflowID: string,
