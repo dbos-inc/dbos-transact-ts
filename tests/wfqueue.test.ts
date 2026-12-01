@@ -322,14 +322,18 @@ describe('queued-wf-tests-simple', () => {
 
       console.log('run side process');
       // We crash a workflow on purpose; this has queued some things up and awaited them...
-      const { stdout, stderr } = await execFileAsync('npx', ['ts-node', '--transpile-only', './tests/wfqtestprocess.ts'], {
-        cwd: process.cwd(),
-        env: {
-          ...process.env,
-          DIE_ON_PURPOSE: 'true',
-          DBOS__APPVERSION: appVersion,
+      const { stdout, stderr } = await execFileAsync(
+        'npx',
+        ['ts-node', '--transpile-only', './tests/wfqtestprocess.ts'],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            DIE_ON_PURPOSE: 'true',
+            DBOS__APPVERSION: appVersion,
+          },
         },
-      });
+      );
 
       expect(stderr).toBeDefined();
       expect(stdout).toBeDefined();
@@ -4655,4 +4659,93 @@ describe('partition-queue-limits', () => {
       await DBOS.cancelWorkflow(id);
     }
   }, 30000);
+});
+
+// The sharded system database finds work through its own dequeueScopes.
+describeUnlessSharded('idle-queue-polls', () => {
+  beforeAll(async () => {
+    const config = generateDBOSTestConfig();
+    await setUpDBOSTestSysDb(config);
+    DBOS.setConfig(config);
+  });
+
+  afterEach(async () => {
+    await DBOS.shutdown();
+  });
+
+  test('idle-queue-poll-skips-dequeue', async () => {
+    // A poll of a queue with nothing enqueued is one probe and runs no dequeue; work enqueued later still starts.
+    const workflow = DBOS.registerWorkflow(async (x: number) => Promise.resolve(x), { name: 'idle-poll-workflow' });
+    await DBOS.launch();
+    const suffix = randomUUID().slice(0, 8);
+    const partitioned = await DBOS.registerQueue(`idle-partitioned-${suffix}`, {
+      partitionConcurrency: 1,
+      minPollingIntervalMs: 10,
+    });
+    const limited = await DBOS.registerQueue(`idle-limited-${suffix}`, { concurrency: 2, minPollingIntervalMs: 10 });
+    const names = new Set([partitioned.name, limited.name]);
+
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const probes = jest.spyOn(sysdb, 'dequeueScopes');
+    const dequeues = [
+      jest.spyOn(sysdb, 'findAndMarkStartableWorkflows'),
+      jest.spyOn(sysdb, 'findAndMarkStartablePartitionedWorkflows'),
+      jest.spyOn(sysdb, 'getQueuePartitions'),
+    ];
+    const ours = (q: unknown) => names.has(typeof q === 'string' ? q : (q as WorkflowQueue).name);
+    try {
+      await retryUntilSuccess(() => {
+        for (const name of names) {
+          expect(probes.mock.calls.filter(([q]) => q === name).length).toBeGreaterThanOrEqual(3);
+        }
+      });
+      for (const spy of dequeues) {
+        expect(spy.mock.calls.filter(([q]) => ours(q))).toEqual([]);
+      }
+
+      const partitionedHandle = await DBOS.startWorkflow(workflow, {
+        queueName: partitioned.name,
+        enqueueOptions: { queuePartitionKey: 'p' },
+      })(1);
+      const limitedHandle = await DBOS.startWorkflow(workflow, { queueName: limited.name })(2);
+      await expect(partitionedHandle.getResult()).resolves.toBe(1);
+      await expect(limitedHandle.getResult()).resolves.toBe(2);
+    } finally {
+      probes.mockRestore();
+      for (const spy of dequeues) spy.mockRestore();
+    }
+  });
+
+  test('full-worker-poll-skips-probe', async () => {
+    // A worker at its concurrency cap never probes for enqueued work.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => (markStarted = resolve));
+    const blocker = DBOS.registerWorkflow(
+      async () => {
+        markStarted();
+        await released;
+      },
+      { name: 'full-worker-blocker' },
+    );
+    await DBOS.launch();
+    const queue = await DBOS.registerQueue(`full-worker-${randomUUID().slice(0, 8)}`, {
+      workerConcurrency: 1,
+      minPollingIntervalMs: 10,
+    });
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const handle = await DBOS.startWorkflow(blocker, { queueName: queue.name })();
+    await started;
+    const probes = jest.spyOn(sysdb, 'dequeueScopes');
+    try {
+      // Long enough for many 10ms polls.
+      await sleepms(300);
+      expect(probes.mock.calls.filter(([q]) => q === queue.name)).toEqual([]);
+    } finally {
+      probes.mockRestore();
+      release();
+    }
+    await handle.getResult();
+  });
 });

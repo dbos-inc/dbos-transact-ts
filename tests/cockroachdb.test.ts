@@ -63,11 +63,18 @@ class CRDBTestClass {
     }
   }
 
+  @DBOS.step()
+  static async streamWriterStep(streamKey: string, value: unknown) {
+    await DBOS.writeStream(streamKey, value);
+  }
+
   @DBOS.workflow()
   static async streamWriterWorkflow(streamKey: string, testValues: unknown[]) {
     for (const value of testValues) {
       await DBOS.writeStream(streamKey, value);
     }
+    // A step's write takes the stream write's other statement shape.
+    await CRDBTestClass.streamWriterStep(streamKey, 'from_step');
     await DBOS.closeStream(streamKey);
   }
 }
@@ -195,7 +202,7 @@ describeIf('cockroachdb', () => {
     for await (const value of DBOS.readStream(wfid, streamKey)) {
       readValues.push(value);
     }
-    expect(readValues).toEqual(testValues);
+    expect(readValues).toEqual([...testValues, 'from_step']);
   });
 
   test('pg-enqueue', async () => {
