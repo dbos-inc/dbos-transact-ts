@@ -359,6 +359,29 @@ export class DBOSWorkflowArchiveNotConfiguredError extends DBOSError {
   }
 }
 
+export const UnserializableStepError = 44;
+/**
+ * Raised when a durably retried step's error cannot be checkpointed and read back.
+ * The offending error is on `culprit`, which is not serialized: as a `cause` it would make this error
+ * as unserializable as the one it reports, so the workflow could not record it as its own outcome.
+ */
+export class DBOSUnserializableStepError extends DBOSError {
+  /** The error that could not be serialized or deserialized. Not serialized, so absent on a replayed error. */
+  declare readonly culprit?: unknown;
+
+  constructor(
+    readonly stepName: string,
+    readonly stepID: number,
+    readonly reason: string,
+    culprit?: unknown,
+  ) {
+    super(`Step ${stepName} (step ID ${stepID}) ${reason}`, UnserializableStepError);
+    this.name = 'DBOSUnserializableStepError';
+    // Non-enumerable, so no error serializer writes it.
+    Object.defineProperty(this, 'culprit', { value: culprit, enumerable: false, writable: false, configurable: true });
+  }
+}
+
 /**
  * True if `e` is a stream-read timeout, including the portable-serialization
  * replay form, which carries only the original type name.
