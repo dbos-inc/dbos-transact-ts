@@ -34,7 +34,7 @@ import type { ExternalStore } from './external_storage';
 import { checkArchiveSupported, type WorkflowArchive } from './workflow_archive';
 import { type AutoUpgradeLoop, autoUpgradableWorkflows, type EnrolledWorkflow } from './auto_upgrade';
 import { TelemetryCollector } from './telemetry/collector';
-import { getActiveSpan, runWithTrace, SpanStatusCode, Tracer } from './telemetry/traces';
+import { type DBOSSpan, getActiveSpan, runWithTrace, SpanStatusCode, Tracer } from './telemetry/traces';
 import { DBOSContextualLogger, DLogger, GlobalLogger } from './telemetry/logs';
 import { TelemetryExporter } from './telemetry/exporters';
 import {
@@ -1095,46 +1095,12 @@ export class DBOSExecutor {
     };
 
     // Run a single attempt of the step function.
-    // If `timeoutMS` is set, race the attempt against a timer, firing the attempt's AbortSignal
-    // (exposed as `DBOS.stepStatus.timeoutSignal`) so the step can cancel its underlying operation.
-    // A timed-out attempt is abandoned: it has no path to record a result, and its eventual
-    // settlement is discarded (Promise.race keeps the abandoned promise's rejection handled,
-    // so it never surfaces as an unhandled rejection).
-    const invokeStepAttempt = async (attemptNum: number | undefined): Promise<R> => {
-      const timeoutAbort = timeoutMS === undefined ? undefined : new AbortController();
-      let cresult: R | undefined;
-      const attemptPromise = runWithTrace(span, async () => {
-        const attempt = {
-          maxAttempts,
-          currentAttempt: attemptNum,
-          timeoutSignal: timeoutAbort?.signal,
-          getCancelSignal: () => cancelWatch.signal,
-        };
-        await runInStepContext(lctx, funcID, attempt, async () => {
-          const sf = stepFn as unknown as (...args: T) => Promise<R>;
-          cresult = await sf.call(clsInst, ...args);
-        });
+    const invokeStepAttempt = (attemptNum: number | undefined): Promise<R> =>
+      this.#invokeStepAttempt(span, lctx, funcID, stepFn, stepFnName, clsInst, args, timeoutMS, {
+        maxAttempts,
+        currentAttempt: attemptNum,
+        getCancelSignal: () => cancelWatch.signal,
       });
-      if (timeoutMS === undefined) {
-        await attemptPromise;
-        return cresult!;
-      }
-
-      const timeoutError = new DBOSStepTimeoutError(stepFnName, timeoutMS);
-      let timeoutID: ReturnType<typeof setTimeout> | undefined = undefined;
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutID = setTimeout(() => {
-          timeoutAbort!.abort(timeoutError);
-          reject(timeoutError);
-        }, timeoutMS);
-      });
-      try {
-        await Promise.race([attemptPromise, timeoutPromise]);
-        return cresult!;
-      } finally {
-        clearTimeout(timeoutID);
-      }
-    };
 
     // Execute the step function.  If it throws an exception, retry with exponential backoff.
     // After reaching the maximum number of retries, throw an DBOSError.
@@ -1244,6 +1210,55 @@ export class DBOSExecutor {
       span.setStatus({ code: SpanStatusCode.OK });
       this.tracer.endSpan(span);
       return funcResult.deserialized as R;
+    }
+  }
+
+  /**
+   * Run a single attempt of a step function at `stepID`, in its own step context.
+   * If `timeoutMS` is set, race the attempt against a timer, firing the attempt's AbortSignal
+   * (exposed as `DBOS.stepStatus.timeoutSignal`) so the step can cancel its underlying operation.
+   * A timed-out attempt is abandoned: it has no path to record a result, and its eventual
+   * settlement is discarded (Promise.race keeps the abandoned promise's rejection handled,
+   * so it never surfaces as an unhandled rejection).
+   */
+  async #invokeStepAttempt<T extends unknown[], R>(
+    span: DBOSSpan,
+    lctx: DBOSLocalCtx,
+    stepID: number,
+    stepFn: TypedAsyncFunction<T, R>,
+    stepFnName: string,
+    clsInst: object | null,
+    args: T,
+    timeoutMS: number | undefined,
+    status: { maxAttempts: number; currentAttempt: number | undefined; getCancelSignal: () => AbortSignal },
+  ): Promise<R> {
+    const timeoutAbort = timeoutMS === undefined ? undefined : new AbortController();
+    let cresult: R | undefined;
+    const attemptPromise = runWithTrace(span, async () => {
+      const attempt = { ...status, timeoutSignal: timeoutAbort?.signal };
+      await runInStepContext(lctx, stepID, attempt, async () => {
+        const sf = stepFn as unknown as (...args: T) => Promise<R>;
+        cresult = await sf.call(clsInst, ...args);
+      });
+    });
+    if (timeoutMS === undefined) {
+      await attemptPromise;
+      return cresult!;
+    }
+
+    const timeoutError = new DBOSStepTimeoutError(stepFnName, timeoutMS);
+    let timeoutID: ReturnType<typeof setTimeout> | undefined = undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutID = setTimeout(() => {
+        timeoutAbort!.abort(timeoutError);
+        reject(timeoutError);
+      }, timeoutMS);
+    });
+    try {
+      await Promise.race([attemptPromise, timeoutPromise]);
+      return cresult!;
+    } finally {
+      clearTimeout(timeoutID);
     }
   }
 
