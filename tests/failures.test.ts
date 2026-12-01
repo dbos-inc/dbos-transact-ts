@@ -10,6 +10,7 @@ import {
   UnexpectedStep,
 } from '../src/error';
 import { DBOSConfig } from '../src/dbos-executor';
+import * as utils from '../src/utils';
 
 describe('failures-tests', () => {
   let config: DBOSConfig;
@@ -223,6 +224,71 @@ describe('failures-tests', () => {
     });
     expect(FailureTestClass.cnt).toBe(1);
     expect(FailureTestClass.success).toBe('');
+  });
+
+  test('long-retry-delay-waits-in-chunks', async () => {
+    // A timer holds at most sleepConfig.maxTimeoutMS; shrink it so a 300ms delay needs several chunks.
+    const savedMaxTimeoutMS = utils.sleepConfig.maxTimeoutMS;
+    utils.sleepConfig.maxTimeoutMS = 50;
+    const chunks: number[] = [];
+    const realSleepms = utils.sleepms;
+    const spy = jest.spyOn(utils, 'sleepms').mockImplementation((ms: number) => {
+      if (new Error().stack?.includes('callStepFunctionAt')) chunks.push(ms);
+      return realSleepms(ms);
+    });
+    try {
+      chunkedCalls = 0;
+      const started = performance.now();
+      await expect(chunkedWaitWorkflow()).resolves.toBe(2);
+      // The loop waits the whole delay, less a little timer and clock slack, one chunk at a time.
+      expect(performance.now() - started).toBeGreaterThanOrEqual(280);
+      expect(chunks).toEqual([50, 50, 50, 50, 50, 50]);
+    } finally {
+      spy.mockRestore();
+      utils.sleepConfig.maxTimeoutMS = savedMaxTimeoutMS;
+    }
+  });
+
+  test('step-max-interval-seconds', async () => {
+    // Record only the step retry loop's sleeps, without waiting them out.
+    const sleeps: number[] = [];
+    const realSleepms = utils.sleepms;
+    const spy = jest.spyOn(utils, 'sleepms').mockImplementation((ms: number) => {
+      if (new Error().stack?.includes('callStepFunctionAt')) {
+        sleeps.push(ms);
+        return Promise.resolve();
+      }
+      return realSleepms(ms);
+    });
+    try {
+      // 1s, then 10s and 100s capped at 5s.
+      for (const run of [
+        () => MaxIntervalTestClass.decoratedWorkflow(),
+        () => maxIntervalRegisteredWorkflow(),
+        () => MaxIntervalTestClass.runStepWorkflow(),
+      ]) {
+        sleeps.length = 0;
+        await expect(run()).rejects.toThrow(DBOSMaxStepRetriesError);
+        expect(sleeps).toEqual([1000, 5000, 5000]);
+      }
+
+      // The first delay is capped too.
+      sleeps.length = 0;
+      await expect(MaxIntervalTestClass.cappedFirstWorkflow()).rejects.toThrow(DBOSMaxStepRetriesError);
+      expect(sleeps).toEqual([2000, 2000]);
+
+      // A zero cap retries without waiting; an infinite one sets no cap.
+      for (const [cap, expected] of [
+        [0, []],
+        [Infinity, [1000, 10000, 100000]],
+      ] as const) {
+        sleeps.length = 0;
+        await expect(MaxIntervalTestClass.capWorkflow(cap)).rejects.toThrow(DBOSMaxStepRetriesError);
+        expect(sleeps).toEqual(expected);
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('no-registration-startwf', async () => {
@@ -556,6 +622,66 @@ class FailureTestClass extends ConfiguredInstance {
     return Promise.resolve(code + 1);
   }
 }
+
+const maxIntervalConfig = { retriesAllowed: true, maxAttempts: 4, backoffRate: 10, maxIntervalSeconds: 5 };
+
+let chunkedCalls = 0;
+const chunkedWaitStep = DBOS.registerStep(
+  async () => {
+    chunkedCalls++;
+    if (chunkedCalls < 2) throw new Error('down');
+    return Promise.resolve(chunkedCalls);
+  },
+  { name: 'chunked-wait-step', retriesAllowed: true, maxAttempts: 2, intervalSeconds: 0.3 },
+);
+const chunkedWaitWorkflow = DBOS.registerWorkflow(async () => chunkedWaitStep(), { name: 'chunkedWaitWorkflow' });
+
+class MaxIntervalTestClass {
+  @DBOS.step(maxIntervalConfig)
+  static async flaky(): Promise<void> {
+    return Promise.reject(new Error('still down'));
+  }
+
+  @DBOS.workflow()
+  static async decoratedWorkflow() {
+    await MaxIntervalTestClass.flaky();
+  }
+
+  @DBOS.workflow()
+  static async runStepWorkflow() {
+    await DBOS.runStep(async () => Promise.reject(new Error('still down')), {
+      name: 'max-interval-run-step',
+      ...maxIntervalConfig,
+    });
+  }
+
+  @DBOS.workflow()
+  static async capWorkflow(maxIntervalSeconds: number) {
+    await DBOS.runStep(async () => Promise.reject(new Error('still down')), {
+      name: 'max-interval-cap-run-step',
+      ...maxIntervalConfig,
+      maxIntervalSeconds,
+    });
+  }
+
+  @DBOS.step({ retriesAllowed: true, maxAttempts: 3, intervalSeconds: 10, maxIntervalSeconds: 2 })
+  static async cappedFirst(): Promise<void> {
+    return Promise.reject(new Error('still down'));
+  }
+
+  @DBOS.workflow()
+  static async cappedFirstWorkflow() {
+    await MaxIntervalTestClass.cappedFirst();
+  }
+}
+
+const maxIntervalRegisteredStep = DBOS.registerStep(async () => Promise.reject(new Error('still down')), {
+  name: 'max-interval-registered-step',
+  ...maxIntervalConfig,
+});
+const maxIntervalRegisteredWorkflow = DBOS.registerWorkflow(async () => maxIntervalRegisteredStep(), {
+  name: 'max-interval-registered-workflow',
+});
 
 class NDWFS {
   static flag = true;

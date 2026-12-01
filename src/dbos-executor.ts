@@ -27,7 +27,7 @@ import {
   DEFAULT_MAX_RECOVERY_ATTEMPTS,
 } from './workflow';
 
-import { type StepConfig, validateStepConfig } from './step';
+import { DEFAULT_MAX_RETRY_INTERVAL_SECONDS, retryDelaySeconds, type StepConfig, validateStepConfig } from './step';
 import * as enterprise from './enterprise';
 import type { ConductorConnection } from './enterprise';
 import type { ExternalStore } from './external_storage';
@@ -69,7 +69,7 @@ import {
   runWithTopContext,
   runWithoutAbortableDbRetries,
 } from './context';
-import { globalParams, sleepms, INTERNAL_QUEUE_NAME, Semaphore } from './utils';
+import { globalParams, sleepms, sleepConfig, INTERNAL_QUEUE_NAME, Semaphore } from './utils';
 import {
   DBOSPortableJSON,
   DBOSSerializer,
@@ -1046,8 +1046,6 @@ export class DBOSExecutor {
 
     await this.systemDatabase.checkIfCanceled(wfid);
 
-    const maxRetryIntervalSec = 3600; // Maximum retry interval: 1 hour
-
     const span = this.tracer.startSpan(stepFnName, {
       operationUUID: wfid,
       operationType: OperationType.STEP,
@@ -1110,13 +1108,13 @@ export class DBOSExecutor {
     try {
       if (stepConfig.retriesAllowed) {
         let attemptNum = 0;
-        let intervalSeconds: number = stepConfig.intervalSeconds ?? 1;
-        if (intervalSeconds > maxRetryIntervalSec) {
-          this.logger.warn(
-            `Step config interval exceeds maximum allowed interval, capped to ${maxRetryIntervalSec} seconds!`,
-          );
-        }
+        const intervalSeconds: number = stepConfig.intervalSeconds ?? 1;
+        const backoffRate = stepConfig.backoffRate ?? 2;
+        const maxIntervalSeconds = stepConfig.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
+        this.#warnIfIntervalOverCap(stepConfig);
         while (result === dbosNull && attemptNum++ < (maxAttempts ?? 3)) {
+          // Every delay, the first included, is capped at maxIntervalSeconds.
+          const delaySeconds = retryDelaySeconds(intervalSeconds, backoffRate, maxIntervalSeconds, attemptNum - 1);
           // Outside the try so workflow cancellation propagates immediately instead of consuming the remaining attempts
           await this.systemDatabase.checkIfCanceled(wfid).catch(endSpanAndRethrow);
           // The workflow is not cancelled, so a fired signal reports a reversed cancel: give this attempt a fresh one
@@ -1139,7 +1137,7 @@ export class DBOSExecutor {
                   this.logger.warn(`Non-retryable error in step. Attempt ${attemptNum} of ${maxAttempts}. ${e.stack}`);
                   span.addEvent(
                     `Step attempt ${attemptNum + 1} failed`,
-                    { retryIntervalSeconds: intervalSeconds, error: e.message, shouldRetry: false },
+                    { retryIntervalSeconds: delaySeconds, error: e.message, shouldRetry: false },
                     performance.now(),
                   );
                   break;
@@ -1163,15 +1161,16 @@ export class DBOSExecutor {
             );
             span.addEvent(
               `Step attempt ${attemptNum + 1} failed`,
-              { retryIntervalSeconds: intervalSeconds, error: (error as Error).message },
+              { retryIntervalSeconds: delaySeconds, error: (error as Error).message },
               performance.now(),
             );
             if (attemptNum < maxAttempts) {
-              // Sleep for an interval, then increase the interval by backoffRate.
-              // Cap at the maximum allowed retry interval.
-              await sleepms(intervalSeconds * 1000);
-              intervalSeconds *= stepConfig.backoffRate ?? 2;
-              intervalSeconds = intervalSeconds < maxRetryIntervalSec ? intervalSeconds : maxRetryIntervalSec;
+              if (!isSchedulableDelay(delaySeconds))
+                endSpanAndRethrow(this.#unschedulableDelay(stepFnName, delaySeconds));
+              // A timer fires after at most sleepConfig.maxTimeoutMS, so a longer delay waits in chunks.
+              for (let remainingMS = delaySeconds * 1000; remainingMS > 0; remainingMS -= sleepConfig.maxTimeoutMS) {
+                await sleepms(Math.min(remainingMS, sleepConfig.maxTimeoutMS));
+              }
             }
           }
         }
@@ -1260,6 +1259,22 @@ export class DBOSExecutor {
     } finally {
       clearTimeout(timeoutID);
     }
+  }
+
+  /** Warn, once per step call, that the first retry delay is cut down to `maxIntervalSeconds`. */
+  #warnIfIntervalOverCap(stepConfig: StepConfig) {
+    const intervalSeconds = stepConfig.intervalSeconds ?? 1;
+    const maxIntervalSeconds = stepConfig.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
+    if (intervalSeconds > maxIntervalSeconds) {
+      this.logger.warn(
+        `Step config interval exceeds maximum allowed interval, capped to ${maxIntervalSeconds} seconds!`,
+      );
+    }
+  }
+
+  /** The error for a retry delay no end time can hold: reachable only with an infinite `maxIntervalSeconds`. */
+  #unschedulableDelay(stepFnName: string, delaySeconds: number): DBOSError {
+    return new DBOSError(`Step ${stepFnName} cannot schedule a retry delay of ${delaySeconds} seconds`);
   }
 
   /**
@@ -1628,4 +1643,9 @@ export class DBOSExecutor {
     }
     return hasher.digest('hex');
   }
+}
+
+/** Whether a retry delay ends at a representable epoch-ms time (an infinite or astronomically long one does not). */
+function isSchedulableDelay(delaySeconds: number): boolean {
+  return Number.isFinite(delaySeconds) && Date.now() + delaySeconds * 1000 <= Number.MAX_SAFE_INTEGER;
 }

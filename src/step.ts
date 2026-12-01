@@ -1,5 +1,8 @@
 import { DBOSError } from './error';
 
+/** The default upper bound, in seconds, on the delay between retry attempts of a step. */
+export const DEFAULT_MAX_RETRY_INTERVAL_SECONDS = 3600;
+
 /**
  * Configuration options for a `DBOS.step` function
  * These apply when a workflow hosts the step; called outside a workflow, a step is an ordinary function call
@@ -13,6 +16,12 @@ export interface StepConfig {
   maxAttempts?: number;
   /** If `retriesAllowed` is true: the multiplier by which the retry interval increases after every retry attempt (default 2) */
   backoffRate?: number;
+  /**
+   * If `retriesAllowed` is true: the upper bound, in seconds, on the delay between retry attempts (default 3600, one hour).
+   * The delay before retry `k` (0-based) is `min(intervalSeconds * backoffRate ** k, maxIntervalSeconds)`.
+   * 0 retries without waiting; `Infinity` sets no cap.
+   */
+  maxIntervalSeconds?: number;
   /** If `retriesAllowed` is true: called after a step throws to decide whether to retry that error. Defaults to retrying every error. */
   shouldRetry?: (error: unknown) => boolean | Promise<boolean>;
   /**
@@ -35,4 +44,30 @@ export function validateStepConfig(config: StepConfig, stepName: string): void {
       `Invalid timeoutMS (${timeoutMS}) in configuration of step ${stepName}: must be a positive number`,
     );
   }
+  const maxIntervalSeconds = config.maxIntervalSeconds;
+  // 0 means no wait, Infinity no cap.
+  if (
+    maxIntervalSeconds !== undefined &&
+    (typeof maxIntervalSeconds !== 'number' || Number.isNaN(maxIntervalSeconds) || maxIntervalSeconds < 0)
+  ) {
+    throw new DBOSError(
+      `Invalid maxIntervalSeconds (${maxIntervalSeconds}) in configuration of step ${stepName}: must be a non-negative number`,
+    );
+  }
+}
+
+/**
+ * The delay, in seconds, before retry `attempt` (0-based): `min(intervalSeconds * backoffRate ** attempt, maxIntervalSeconds)`.
+ * A backoff past the float range saturates, at the cap for a positive interval and at 0 otherwise, and a delay is never negative.
+ */
+export function retryDelaySeconds(
+  intervalSeconds: number,
+  backoffRate: number,
+  maxIntervalSeconds: number,
+  attempt: number,
+): number {
+  let delay = intervalSeconds * backoffRate ** attempt;
+  // Past the float range (or 0 times an infinite backoff), long after the delay reached the cap.
+  if (!Number.isFinite(delay)) delay = intervalSeconds > 0 ? maxIntervalSeconds : 0;
+  return Math.max(0, Math.min(delay, maxIntervalSeconds));
 }
