@@ -58,11 +58,11 @@ describe('failures-tests', () => {
   });
 
   test('failing-step', async () => {
-    let startTime = Date.now();
+    let startTime = performance.now();
     await expect(FailureTestClass.testFailStepWorkflow()).resolves.toBe(2);
-    expect(Date.now() - startTime).toBeGreaterThanOrEqual(950);
+    expect(performance.now() - startTime).toBeGreaterThanOrEqual(950);
 
-    startTime = Date.now();
+    startTime = performance.now();
     try {
       await FailureTestClass.testFailStepWorkflow();
       expect(true).toBe(false); // An exception should be thrown first
@@ -73,7 +73,7 @@ describe('failures-tests', () => {
       expect(e.errors[0].message).toBe('bad number');
       expect(e.errors[1].message).toBe('bad number');
     }
-    expect(Date.now() - startTime).toBeGreaterThanOrEqual(950);
+    expect(performance.now() - startTime).toBeGreaterThanOrEqual(950);
 
     // A workflow hosts the step, so its retry policy and step context apply.
     FailureTestClass.cnt = 0;
