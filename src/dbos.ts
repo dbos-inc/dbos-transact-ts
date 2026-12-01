@@ -657,6 +657,9 @@ export class StepReservation {
    */
   async run<Return>(func: () => Promise<Return>, config: StepConfig & { name?: string } = {}): Promise<Return> {
     ensureDBOSIsLaunched('steps');
+    if (config.durableRetries) {
+      throw new DBOSError('A step reservation holds a single step ID, so it cannot run a step with durableRetries');
+    }
     if (this.#used) {
       throw new DBOSInvalidWorkflowTransitionError('A step reservation can only be run once');
     }

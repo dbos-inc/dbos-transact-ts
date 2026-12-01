@@ -145,20 +145,23 @@ export function getNextWFID(assignedID?: string) {
   return wfId;
 }
 
-export function functionIDGetIncrement(): number {
+// Take the next call ID, and reserve `extraIDs` more right after it for the same call.
+export function functionIDGetIncrement(extraIDs: number = 0): number {
   const pctx = getCurrentContextStore();
   if (!pctx) throw new DBOSInvalidWorkflowTransitionError(`Attempt to get a call ID number outside of a workflow`);
-  return functionIDGetIncrementForCtx(pctx);
+  return functionIDGetIncrementForCtx(pctx, extraIDs);
 }
 
 // Take the next call ID from a context held across awaits, where the ambient one may have moved on.
-export function functionIDGetIncrementForCtx(pctx: DBOSLocalCtx): number {
+export function functionIDGetIncrementForCtx(pctx: DBOSLocalCtx, extraIDs: number = 0): number {
   if (!isInWorkflowCtx(pctx))
     throw new DBOSInvalidWorkflowTransitionError(
       `Attempt to get a call ID number in a workflow that is already in a call`,
     );
   if (pctx.curWFFunctionId === undefined) pctx.curWFFunctionId = 0;
-  return pctx.curWFFunctionId++;
+  const id = pctx.curWFFunctionId;
+  pctx.curWFFunctionId += 1 + extraIDs;
+  return id;
 }
 
 export function functionIDGet(): number {

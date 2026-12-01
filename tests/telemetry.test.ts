@@ -311,3 +311,50 @@ describe('workflow-span-only-for-runs', () => {
     expect(spanCounts(childID)).toEqual([1, 1]);
   });
 });
+
+let durableAttemptCalls = 0;
+const durableAttemptStep = DBOS.registerStep(
+  async () => {
+    durableAttemptCalls++;
+    if (durableAttemptCalls < 3) throw new Error(`fail ${durableAttemptCalls}`);
+    return Promise.resolve('ok');
+  },
+  { name: 'durableAttemptStep', durableRetries: true, retriesAllowed: true, intervalSeconds: 0, maxAttempts: 3 },
+);
+const durableAttemptWorkflow = DBOS.registerWorkflow(async () => durableAttemptStep(), {
+  name: 'durableAttemptWorkflow',
+});
+
+describe('durable-retry-attempt-spans', () => {
+  const memoryExporter = new InMemorySpanExporter();
+
+  beforeAll(async () => {
+    const provider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(memoryExporter)],
+    });
+    provider.register();
+    const config = { ...generateDBOSTestConfig(), tracingEnabled: true };
+    await setUpDBOSTestSysDb(config);
+    DBOS.setConfig(config);
+    await DBOS.launch();
+  });
+
+  afterAll(async () => {
+    await DBOS.shutdown();
+    trace.disable();
+    context.disable();
+  });
+
+  test('one-span-per-attempt', async () => {
+    memoryExporter.reset();
+    await expect(durableAttemptWorkflow()).resolves.toBe('ok');
+
+    const spans = memoryExporter
+      .getFinishedSpans()
+      .filter((s) => s.name === 'durableAttemptStep')
+      .sort((a, b) => a.startTime[0] - b.startTime[0] || a.startTime[1] - b.startTime[1]);
+    // Each retried attempt's span fails with its own error; the last one succeeds.
+    expect(spans.map((s) => s.status.code)).toEqual([SpanStatusCode.ERROR, SpanStatusCode.ERROR, SpanStatusCode.OK]);
+    expect(spans.slice(0, 2).map((s) => s.status.message)).toEqual(['fail 1', 'fail 2']);
+  });
+});
