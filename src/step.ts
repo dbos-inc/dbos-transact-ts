@@ -25,6 +25,13 @@ export interface StepConfig {
   /** If `retriesAllowed` is true: called after a step throws to decide whether to retry that error. Defaults to retrying every error. */
   shouldRetry?: (error: unknown) => boolean | Promise<boolean>;
   /**
+   * If `true`, retry the step durably (default false): each attempt and each backoff wait is checkpointed as its own step,
+   * so a recovered workflow resumes from its last attempt instead of restarting the retries.
+   * Requires `retriesAllowed: true` and `maxAttempts` of at least 1. The step takes `2 * maxAttempts - 1` step IDs,
+   * however many attempts it runs. Every attempt's error is checkpointed, so it must survive serialization.
+   */
+  durableRetries?: boolean;
+  /**
    * Maximum duration in milliseconds of a single attempt of this step.
    * An attempt exceeding this fails with `DBOSStepTimeoutError`; if `retriesAllowed` is true, it is retried like any other failure.
    * While an attempt runs, `DBOS.stepStatus.timeoutSignal` fires when the timeout expires so the step can cancel its underlying operation.
@@ -54,6 +61,25 @@ export function validateStepConfig(config: StepConfig, stepName: string): void {
       `Invalid maxIntervalSeconds (${maxIntervalSeconds}) in configuration of step ${stepName}: must be a non-negative number`,
     );
   }
+  if (config.durableRetries) {
+    if (!config.retriesAllowed) {
+      throw new DBOSError(
+        `Step ${stepName} sets durableRetries without retriesAllowed. Durable retries require retriesAllowed: true.`,
+      );
+    }
+    const maxAttempts = config.maxAttempts ?? 3;
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+      throw new DBOSError(
+        `Step ${stepName} has maxAttempts=${maxAttempts}. Durable retries need at least one attempt, as a whole number.`,
+      );
+    }
+  }
+}
+
+/** Step IDs a step takes past its own: with durable retries, an attempt and a backoff sleep per retry. */
+export function durableRetryReservedIDs(config: StepConfig): number {
+  const maxAttempts = config.maxAttempts ?? 3;
+  return config.durableRetries && maxAttempts > 1 ? 2 * (maxAttempts - 1) : 0;
 }
 
 /**

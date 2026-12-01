@@ -27,7 +27,13 @@ import {
   DEFAULT_MAX_RECOVERY_ATTEMPTS,
 } from './workflow';
 
-import { DEFAULT_MAX_RETRY_INTERVAL_SECONDS, retryDelaySeconds, type StepConfig, validateStepConfig } from './step';
+import {
+  DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
+  durableRetryReservedIDs,
+  retryDelaySeconds,
+  type StepConfig,
+  validateStepConfig,
+} from './step';
 import * as enterprise from './enterprise';
 import type { ConductorConnection } from './enterprise';
 import type { ExternalStore } from './external_storage';
@@ -1023,7 +1029,8 @@ export class DBOSExecutor {
     validateStepConfig(stepConfig, stepFnName);
 
     // Intentionally advance the function ID before any awaits, then work with a copy of the context.
-    const funcID = functionIDGetIncrement();
+    // A durably retried step also takes the IDs of its later attempts and backoff sleeps, whether or not they run.
+    const funcID = functionIDGetIncrement(durableRetryReservedIDs(stepConfig));
     const lctx = { ...getCurrentContextStore()! };
     return await this.callStepFunctionAt(funcID, lctx, stepFn, stepFnName, stepConfig, clsInst, ...args);
   }
