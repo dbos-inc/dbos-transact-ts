@@ -461,7 +461,11 @@ function reviveNestedErrors(target: object, value: Record<string, unknown>) {
   });
 }
 
-export async function deserializeResError(
+/**
+ * Decode a recorded error and return it, whatever its format; only a decode failure throws.
+ * A portable-format error comes back as a `PortableWorkflowError`.
+ */
+export async function reviveResError(
   serializedValue: string | null,
   serialization: string | null,
   serializer: DBOSSerializer,
@@ -470,9 +474,20 @@ export async function deserializeResError(
   // The portable form carries a language-neutral record rather than a serialized Error.
   if (serialization === DBOSPortableJSON.name()) {
     const errdata = parsed as JsonWorkflowErrorData;
-    throw new PortableWorkflowError(errdata.message, errdata.name, errdata.code, errdata.data);
+    return new PortableWorkflowError(errdata.message, errdata.name, errdata.code, errdata.data);
   }
   return deserializeErrorWithCause(parsed);
+}
+
+export async function deserializeResError(
+  serializedValue: string | null,
+  serialization: string | null,
+  serializer: DBOSSerializer,
+): Promise<Error> {
+  const err = await reviveResError(serializedValue, serialization, serializer);
+  // A portable-format error is thrown rather than returned.
+  if (serialization === DBOSPortableJSON.name()) throw err;
+  return err;
 }
 
 // Attempt to deserialize a value, but if it fails, retun the raw string.

@@ -295,6 +295,7 @@ describe('failures-tests', () => {
   test.each([
     ['ordinary, retried', { retriesAllowed: true, intervalSeconds: 0, maxAttempts: 3 }],
     ['ordinary, not retried', {}],
+    ['durable', { durableRetries: true, retriesAllowed: true, intervalSeconds: 0, maxAttempts: 3 }],
   ] as const)('body-cancelled-error-is-unrecorded (%s)', async (_label, stepConfig) => {
     cancelledBodyCalls = 0;
     cancelledBodyRejection = undefined;
