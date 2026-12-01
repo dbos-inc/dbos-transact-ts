@@ -1,10 +1,11 @@
-import { DBOS, ConfiguredInstance } from '../src/';
+import { DBOS, ConfiguredInstance, StepConfig } from '../src/';
 import { generateDBOSTestConfig, reexecuteWorkflowById, setUpDBOSTestSysDb } from './helpers';
 import { randomUUID } from 'node:crypto';
 import { StatusString } from '../src/workflow';
 import {
   DBOSError,
   DBOSMaxStepRetriesError,
+  DBOSWorkflowCancelledError,
   DBOSNotRegisteredError,
   getDBOSErrorCode,
   UnexpectedStep,
@@ -289,6 +290,22 @@ describe('failures-tests', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  test.each([
+    ['ordinary, retried', { retriesAllowed: true, intervalSeconds: 0, maxAttempts: 3 }],
+    ['ordinary, not retried', {}],
+  ] as const)('body-cancelled-error-is-unrecorded (%s)', async (_label, stepConfig) => {
+    cancelledBodyCalls = 0;
+    cancelledBodyRejection = undefined;
+    const wfid = randomUUID();
+    // The step body reports its workflow cancelled; the step call rejects with that error, as is.
+    await expect(DBOS.withNextWorkflowID(wfid, () => cancelledBodyWorkflow(stepConfig))).resolves.toBe('rejected');
+    expect(cancelledBodyRejection).toBeInstanceOf(DBOSWorkflowCancelledError);
+    expect((cancelledBodyRejection as Error).message).toBe(`Workflow ${wfid} has been cancelled`);
+    expect(cancelledBodyCalls).toBe(1);
+    // No row at the step's ID, nor a backoff sleep after it.
+    expect(await DBOS.listWorkflowSteps(wfid)).toEqual([]);
   });
 
   test('no-registration-startwf', async () => {
@@ -622,6 +639,28 @@ class FailureTestClass extends ConfiguredInstance {
     return Promise.resolve(code + 1);
   }
 }
+
+let cancelledBodyCalls = 0;
+let cancelledBodyRejection: unknown = undefined;
+const cancelledBodyWorkflow = DBOS.registerWorkflow(
+  async (stepConfig: StepConfig) => {
+    try {
+      await DBOS.runStep(
+        async () => {
+          cancelledBodyCalls++;
+          return Promise.reject(new DBOSWorkflowCancelledError(DBOS.workflowID!));
+        },
+        { name: 'cancelled-body-step', ...stepConfig },
+      );
+    } catch (e) {
+      // Caught, so the workflow, which is not cancelled, can finish: one that throws its own cancellation waits for it.
+      cancelledBodyRejection = e;
+      return 'rejected';
+    }
+    return 'resolved';
+  },
+  { name: 'cancelledBodyWorkflow' },
+);
 
 const maxIntervalConfig = { retriesAllowed: true, maxAttempts: 4, backoffRate: 10, maxIntervalSeconds: 5 };
 

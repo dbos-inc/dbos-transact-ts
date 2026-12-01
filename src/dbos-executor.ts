@@ -1126,8 +1126,8 @@ export class DBOSExecutor {
             result = await invokeStepAttempt(attemptNum);
           } catch (error) {
             await rethrowIfCancelled();
-            // Lost ownership parks the workflow; retrying would only rerun the step body.
-            if (error instanceof DBOSWorkflowConflictError) endSpanAndRethrow(error);
+            // Lost ownership parks the workflow, and a cancelled workflow stops: neither is recorded or retried.
+            if (isUnrecordedStepError(error)) endSpanAndRethrow(error);
             const e = error as Error;
             if (stepConfig.shouldRetry) {
               try {
@@ -1179,7 +1179,7 @@ export class DBOSExecutor {
           result = await invokeStepAttempt(undefined);
         } catch (error) {
           await rethrowIfCancelled();
-          if (error instanceof DBOSWorkflowConflictError) endSpanAndRethrow(error);
+          if (isUnrecordedStepError(error)) endSpanAndRethrow(error);
           err = error as Error;
         }
       }
@@ -1648,4 +1648,12 @@ export class DBOSExecutor {
 /** Whether a retry delay ends at a representable epoch-ms time (an infinite or astronomically long one does not). */
 function isSchedulableDelay(delaySeconds: number): boolean {
   return Number.isFinite(delaySeconds) && Date.now() + delaySeconds * 1000 <= Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Errors a step attempt passes through unrecorded and unretried, whatever its retry policy:
+ * lost ownership parks the workflow, and a cancelled workflow stops.
+ */
+function isUnrecordedStepError(e: unknown): boolean {
+  return e instanceof DBOSWorkflowConflictError || e instanceof DBOSWorkflowCancelledError;
 }
