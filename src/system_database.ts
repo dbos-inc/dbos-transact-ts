@@ -2813,7 +2813,8 @@ export class SystemDatabase {
   async #cancelWorkflows(workflowIDs: string[]): Promise<void> {
     // Unless already complete or cancelled: a repeat cancel would restamp completion.
     const params: unknown[] = [StatusString.CANCELLED, StatusString.SUCCESS, StatusString.ERROR];
-    await this.#completeWakingWaiters(
+    const shardKeyColumn = this.keyColumn(undefined);
+    const cancelled = await this.#completeWakingWaiters<{ workflow_uuid: string; shard_key?: string | null }>(
       `UPDATE "${this.schemaName}".workflow_status
        SET status = $1, owner_xid = NULL, deduplication_id = NULL, started_at_epoch_ms = NULL,
            suspend_key = NULL,
@@ -2822,7 +2823,20 @@ export class SystemDatabase {
        WHERE ${this.wfIn(undefined, workflowIDs, params)}
          AND status NOT IN ($1, $2, $3)`,
       params,
+      shardKeyColumn ? ['workflow_uuid', `${shardKeyColumn} AS shard_key`] : ['workflow_uuid'],
     );
+    // Wake stream readers of each cancelled workflow; without LISTEN/NOTIFY this is a no-op and they poll.
+    for (const row of cancelled) {
+      this.signalNotification(DBOS_STREAMS_CHANNEL, this.#streamWorkflowWakeup(row));
+    }
+  }
+
+  /** The streams-channel payload waking every reader of the workflow's streams, keyed by its shard key when the row carries one. */
+  #streamWorkflowWakeup(row: { workflow_uuid: string; shard_key?: string | null }): string {
+    if (row.shard_key !== undefined && row.shard_key !== null && row.shard_key !== '') {
+      return bindShardKeys([[row.workflow_uuid, row.shard_key]], () => this.waiter(row.workflow_uuid, ''));
+    }
+    return this.waiter(row.workflow_uuid, '');
   }
 
   @dbRetry()
@@ -4851,7 +4865,8 @@ export class SystemDatabase {
     const scope = this.appNameFilter('application_name', this.appName, params);
     // Literal statuses let the planner match idx_workflow_status_deadline_v2 under any plan mode.
     // SKIP LOCKED leaves a row a dequeue or a peer's sweep holds for the next sweep.
-    const rows = await this.#completeWakingWaiters<{ workflow_uuid: string }>(
+    const shardKeyColumn = this.keyColumn(undefined);
+    const rows = await this.#completeWakingWaiters<{ workflow_uuid: string; shard_key?: string | null }>(
       `UPDATE "${this.schemaName}".workflow_status
        SET status = $1, owner_xid = NULL, deduplication_id = NULL, started_at_epoch_ms = NULL,
            suspend_key = NULL,
@@ -4867,8 +4882,12 @@ export class SystemDatabase {
          LIMIT $3
          FOR UPDATE SKIP LOCKED)`,
       params,
-      ['workflow_uuid'],
+      shardKeyColumn ? ['workflow_uuid', `${shardKeyColumn} AS shard_key`] : ['workflow_uuid'],
     );
+    // Wake stream readers of each cancelled workflow; without LISTEN/NOTIFY this is a no-op and they poll.
+    for (const row of rows) {
+      this.signalNotification(DBOS_STREAMS_CHANNEL, this.#streamWorkflowWakeup(row));
+    }
     return rows.map((r) => r.workflow_uuid);
   }
 
