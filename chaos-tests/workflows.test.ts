@@ -38,7 +38,7 @@ describe('chaos-tests', () => {
   afterEach(async () => {
     // Stop chaos monkey before teardown
     if (chaosMonkey) {
-      chaosMonkey.stop();
+      await chaosMonkey.stop();
     }
 
     await DBOS.shutdown();
