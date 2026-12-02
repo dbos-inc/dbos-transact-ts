@@ -98,7 +98,7 @@ export interface ClientEnqueueOptions extends EnqueueWorkflowOptions {
 /**
  * Options for `DBOSClient.storeExternalObject`, which must name the owner workflow.
  */
-export interface ClientStoreExternalObjectOptions extends StoreExternalObjectOptions {
+export interface ClientStoreExternalObjectOptions extends Omit<StoreExternalObjectOptions, 'cache'> {
   ownerWorkflowID: string;
 }
 

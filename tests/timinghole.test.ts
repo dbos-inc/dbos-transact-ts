@@ -837,6 +837,44 @@ describe('run-workflow-once-tests', () => {
     expect(sysdb.checkForRunningWorkflow(workflowID)).toBe(false);
   });
 
+  test('running-entries-report-idle-ids', () => {
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const onIdle = sysdb.onIdle;
+    const idle: string[] = [];
+    sysdb.onIdle = (id) => idle.push(id);
+    try {
+      const workflowID = randomUUID();
+      const first = sysdb.registerRunningWorkflow(workflowID);
+      const second = sysdb.registerRunningWorkflow(workflowID);
+      first.release();
+      expect(idle).toEqual([]);
+      second.release();
+      second.release();
+      expect(idle).toEqual([workflowID]);
+    } finally {
+      sysdb.onIdle = onIdle;
+    }
+  });
+
+  test('deleting-a-running-workflow-reports-it-idle', async () => {
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const onIdle = sysdb.onIdle;
+    const idle: string[] = [];
+    sysdb.onIdle = (id) => idle.push(id);
+    try {
+      const workflowID = randomUUID();
+      const entry = sysdb.registerRunningWorkflow(workflowID);
+      await DBOS.deleteWorkflow(workflowID);
+      // Only this ID: other workflows may go idle while the delete awaits.
+      expect(idle.filter((id) => id === workflowID)).toHaveLength(1);
+      // Its execution's later release finds nothing, so the ID isn't reported twice.
+      entry.release();
+      expect(idle.filter((id) => id === workflowID)).toHaveLength(1);
+    } finally {
+      sysdb.onIdle = onIdle;
+    }
+  });
+
   test('dispatch-without-a-token-is-refused', async () => {
     // A dequeued dispatch must carry the claim's token; without one nothing runs or registers.
     Handoff.reset();

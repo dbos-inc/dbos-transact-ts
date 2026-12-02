@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { DBOS } from '@dbos-inc/dbos-sdk';
 import { Client } from 'pg';
-import { dropDB, withTimeout } from './test-helpers';
+import { dropDB, waitForLeaders, withTimeout } from './test-helpers';
 import { Kafka, KafkaConfig, Producer, Admin, ConfigResourceTypes } from 'kafkajs';
 import { EventEmitter } from 'node:events';
 import { ConfluentKafkaReceiver } from '..';
@@ -138,8 +138,10 @@ async function createTopics(admin: Admin, topics: string[]) {
       numPartitions: 1,
       replicationFactor: 1,
     })),
+    waitForLeaders: false,
     timeout: 5000,
   });
+  await waitForLeaders(admin, topics);
 }
 
 async function purgeTopic(admin: Admin, topic: string) {

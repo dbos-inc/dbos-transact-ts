@@ -18,6 +18,7 @@ on:
       - synchronize
     paths-ignore:
       - 'README.md'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

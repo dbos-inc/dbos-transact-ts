@@ -418,7 +418,10 @@ export class DBOSExecutor {
         stores: config.externalStores,
         serializer: this.serializer,
         checkCallerOwner: true,
+        isActiveWorkflow: (workflowID) => this.systemDatabase.checkForRunningWorkflow(workflowID),
       });
+      const storage = this.externalStorage;
+      this.systemDatabase.onIdle = (workflowID) => storage.releaseWorkflow(workflowID);
     }
 
     this.workflowArchive = config.workflowArchive;
