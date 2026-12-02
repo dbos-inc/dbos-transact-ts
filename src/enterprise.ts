@@ -110,6 +110,14 @@ export interface ExternalObjectStoreOptions {
   serializationType: WorkflowSerializationFormat;
   key?: string;
   storeID?: string;
+  /** Within a workflow, keep the stored bytes in memory until it has no execution left in this process. */
+  cache?: boolean;
+}
+
+/** How to load one external object. */
+export interface ExternalObjectLoadOptions {
+  /** Within a workflow, keep downloaded bytes in memory until it has no execution left in this process. */
+  cache?: boolean;
 }
 
 /**
@@ -119,7 +127,9 @@ export interface ExternalObjectStoreOptions {
 export interface ExternalStorage {
   readonly stores: ExternalStore[];
   store(value: unknown, options: ExternalObjectStoreOptions): Promise<ExternalObjectRef>;
-  get(ref: ExternalObjectRef): Promise<unknown>;
+  get(ref: ExternalObjectRef, options?: ExternalObjectLoadOptions): Promise<unknown>;
+  /** Drop what the workflow cached, once it has no execution left in this process. */
+  releaseWorkflow(workflowID: string): void;
 }
 
 export interface ExternalStorageOptions {
@@ -127,6 +137,8 @@ export interface ExternalStorageOptions {
   serializer: DBOSSerializer;
   /** Refuse a store from a workflow that no longer owns its execution; off for clients, whose caller may be in another database. */
   checkCallerOwner?: boolean;
+  /** Whether a workflow has an execution running in this process; without it, nothing is cached. */
+  isActiveWorkflow?: (workflowID: string) => boolean;
 }
 
 export type ExternalStorageFactory = new (sysdb: SystemDatabase, options: ExternalStorageOptions) => ExternalStorage;

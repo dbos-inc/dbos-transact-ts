@@ -218,6 +218,22 @@ export interface StoreExternalObjectOptions {
   shardKey?: string;
   /** The store to upload to; required when several are configured. */
   storeID?: string;
+  /**
+   * Within a workflow, keep the stored bytes in memory until the workflow finishes, so later loads in this process
+   * skip the download. Defaults to true; pass false for values too large to hold.
+   */
+  cache?: boolean;
+}
+
+/**
+ * Options for `DBOS.loadExternalObject`
+ */
+export interface LoadExternalObjectOptions {
+  /**
+   * A value cached in this process is read from memory; otherwise, within a workflow, keep the downloaded bytes in
+   * memory until the workflow finishes. Defaults to true.
+   */
+  cache?: boolean;
 }
 
 /** Options naming the shard key of the workflow an operation addresses. */
@@ -2077,6 +2093,7 @@ export class DBOS {
         serializationType: options.serializationType ?? DBOS.#defaultSerializationType,
         key: options.key,
         storeID: options.storeID,
+        cache: options.cache ?? true,
       })) as ExternalObjectRef<T>;
     return await bindShardKeys([[owner, options.shardKey]], () =>
       DBOS.isInWorkflow() ? DBOS.runStep(store, { name: 'DBOS.storeExternalObject' }) : store(),
@@ -2087,9 +2104,10 @@ export class DBOS {
    * Load the value an external object ref points to. Call it from a step, not a workflow, and use the value
    * in that step: a step's return value is checkpointed, so return only a small result.
    * @param ref - A ref returned by `storeExternalObject`
+   * @param options - {@link LoadExternalObjectOptions}
    * @returns The stored value
    */
-  static async loadExternalObject<T>(ref: ExternalObjectRef<T>): Promise<T> {
+  static async loadExternalObject<T>(ref: ExternalObjectRef<T>, options: LoadExternalObjectOptions = {}): Promise<T> {
     ensureDBOSIsLaunched('loadExternalObject');
     // A load is I/O, so it belongs in a step's retries and checkpointed errors, not a workflow body.
     if (DBOS.isInWorkflow()) {
@@ -2098,7 +2116,7 @@ export class DBOS {
           "a step's return value is checkpointed, so return only a small result.",
       );
     }
-    return (await DBOS.#externalStorage().get(ref)) as T;
+    return (await DBOS.#externalStorage().get(ref, { cache: options.cache ?? true })) as T;
   }
 
   /**

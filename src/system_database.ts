@@ -1144,6 +1144,9 @@ export class SystemDatabase {
   /** Executions running in this process, by workflow ID; a re-dispatch runs alongside its stale execution, which parks at its next write. */
   readonly runningWorkflowMap: Map<string, RunningWorkflowEntry[]> = new Map();
 
+  /** Called with a workflow ID once its last execution here ends. */
+  onIdle?: (workflowID: string) => void;
+
   // Keyed by waiter key, as one ID can live under several shard keys.
   readonly #cancelWatchers: Map<
     string,
@@ -3071,7 +3074,7 @@ export class SystemDatabase {
       }
     });
     for (const wfid of deleted) {
-      this.runningWorkflowMap.delete(wfid);
+      this.#forgetRunningWorkflow(wfid);
     }
   }
 
@@ -3085,7 +3088,14 @@ export class SystemDatabase {
     }
 
     for (const wfid of allIds) {
-      this.runningWorkflowMap.delete(wfid);
+      this.#forgetRunningWorkflow(wfid);
+    }
+  }
+
+  // Its executions' later releases find nothing, so the workflow goes idle here.
+  #forgetRunningWorkflow(workflowID: string): void {
+    if (this.runningWorkflowMap.delete(workflowID)) {
+      this.onIdle?.(workflowID);
     }
   }
 
@@ -3600,7 +3610,10 @@ export class SystemDatabase {
         const index = entries?.indexOf(entry) ?? -1;
         if (index < 0) return;
         entries!.splice(index, 1);
-        if (entries!.length === 0) this.runningWorkflowMap.delete(workflowID);
+        if (entries!.length === 0) {
+          this.runningWorkflowMap.delete(workflowID);
+          this.onIdle?.(workflowID);
+        }
       },
     };
     const entries = this.runningWorkflowMap.get(workflowID);

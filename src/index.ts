@@ -13,6 +13,7 @@ export {
   ReadStreamOffsetOptions,
   ShardKeyOptions,
   StoreExternalObjectOptions,
+  LoadExternalObjectOptions,
 } from './dbos';
 
 export type { StepReservation } from './dbos';
