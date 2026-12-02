@@ -865,10 +865,11 @@ describe('run-workflow-once-tests', () => {
       const workflowID = randomUUID();
       const entry = sysdb.registerRunningWorkflow(workflowID);
       await DBOS.deleteWorkflow(workflowID);
-      expect(idle).toEqual([workflowID]);
+      // Only this ID: other workflows may go idle while the delete awaits.
+      expect(idle.filter((id) => id === workflowID)).toHaveLength(1);
       // Its execution's later release finds nothing, so the ID isn't reported twice.
       entry.release();
-      expect(idle).toEqual([workflowID]);
+      expect(idle.filter((id) => id === workflowID)).toHaveLength(1);
     } finally {
       sysdb.onIdle = onIdle;
     }
