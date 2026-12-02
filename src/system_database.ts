@@ -43,6 +43,7 @@ import {
   Semaphore,
   sleepConfig,
   sleepms,
+  sleepUnlessAborted,
 } from './utils';
 import { GlobalLogger } from './telemetry/logs';
 import { currentDbRetryAbortSignal, currentOwnerXid, getCurrentContextStore } from './context';
@@ -3826,7 +3827,8 @@ export class SystemDatabase {
   // polling for it is correct. Callers that know the row must already exist
   // (e.g. a run parking on an outcome it just failed to write) pass
   // `failIfMissing` to fail fast with DBOSNonExistentWorkflowError instead of
-  // polling forever.
+  // polling forever. Aborting `signal` stops the wait: it rejects with the
+  // signal's reason instead of polling again.
   async awaitWorkflowResult(
     workflowID: string,
     timeoutSeconds?: number,
@@ -3834,6 +3836,7 @@ export class SystemDatabase {
     timerFuncID?: number,
     pollingIntervalMs?: number,
     failIfMissing?: boolean,
+    signal?: AbortSignal,
   ): Promise<SystemDatabaseStoredResult | undefined> {
     const timeoutms = timeoutSeconds !== undefined ? timeoutSeconds * 1000 : undefined;
     let finishTime = timeoutms !== undefined ? Date.now() + timeoutms : undefined;
@@ -3846,6 +3849,7 @@ export class SystemDatabase {
     }
 
     while (true) {
+      signal?.throwIfAborted();
       if (callerID) await this.checkIfCanceledLimited(callerID);
       let rows: workflow_status[];
       try {
@@ -3888,15 +3892,21 @@ export class SystemDatabase {
 
       let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
       poll = Math.min(pollIntervalMs, poll);
-      await sleepms(poll);
+      await sleepUnlessAborted(poll, signal);
     }
   }
 
   @dbRetry()
-  async awaitFirstWorkflowId(workflowIds: string[], callerID?: string, pollingIntervalMs?: number): Promise<string> {
+  async awaitFirstWorkflowId(
+    workflowIds: string[],
+    callerID?: string,
+    pollingIntervalMs?: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
     const pollIntervalMs = pollingIntervalMs ?? this.dbPollingIntervalResultMs;
 
     while (true) {
+      signal?.throwIfAborted();
       if (callerID) await this.checkIfCanceledLimited(callerID);
 
       const first = await this.checkFirstWorkflowId(workflowIds);
@@ -3904,7 +3914,7 @@ export class SystemDatabase {
         return first;
       }
 
-      await sleepms(pollIntervalMs);
+      await sleepUnlessAborted(pollIntervalMs, signal);
     }
   }
 
@@ -3925,11 +3935,17 @@ export class SystemDatabase {
   }
 
   @dbRetry()
-  async awaitWorkflowIds(workflowIds: string[], callerID?: string, pollingIntervalMs?: number): Promise<void> {
+  async awaitWorkflowIds(
+    workflowIds: string[],
+    callerID?: string,
+    pollingIntervalMs?: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const remainingWorkflowIds = new Set(workflowIds);
     const pollIntervalMs = pollingIntervalMs ?? this.dbPollingIntervalResultMs;
 
     while (remainingWorkflowIds.size > 0) {
+      signal?.throwIfAborted();
       const currentWorkflowIds = [...remainingWorkflowIds];
 
       if (callerID) await this.checkIfCanceledLimited(callerID);
@@ -3941,7 +3957,7 @@ export class SystemDatabase {
         return;
       }
 
-      await sleepms(pollIntervalMs);
+      await sleepUnlessAborted(pollIntervalMs, signal);
     }
   }
 
@@ -4375,7 +4391,9 @@ export class SystemDatabase {
       timeoutFunctionID: number;
     },
     pollingIntervalMs?: number,
+    signal?: AbortSignal,
   ): Promise<{ serializedValue: string | null; serialization: string | null }> {
+    signal?.throwIfAborted();
     const startTime = Date.now();
     // Check if the operation has been done before for OAOO (only do this inside a workflow).
     if (callerWorkflow) {
@@ -4448,6 +4466,7 @@ export class SystemDatabase {
       const cbr = this.workflowEventsMap.registerCallback(payloadKey, resolveNotification!);
 
       try {
+        signal?.throwIfAborted();
         if (callerWorkflow?.workflowID) await this.checkIfCanceledLimited(callerWorkflow?.workflowID);
         // Check if the key is already in the DB, then wait for the notification if it isn't.
         const initRecvRows = await readEvent();
@@ -4464,11 +4483,14 @@ export class SystemDatabase {
         let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
         poll = Math.min(pollIntervalMs, poll);
         const { promise, cancel } = cancellableSleep(poll);
+        // An abort ends the sleep early; the next pass rejects with its reason.
+        signal?.addEventListener('abort', cancel, { once: true });
 
         try {
           await Promise.race([valuePromise, promise]);
         } finally {
           cancel();
+          signal?.removeEventListener('abort', cancel);
         }
       } finally {
         this.workflowEventsMap.deregisterCallback(cbr);

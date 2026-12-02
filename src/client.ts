@@ -9,6 +9,7 @@ import {
   type ApplicationRowCounts,
   type DebounceParams,
   type DebounceResult,
+  type SystemDatabaseStoredResult,
   DBOS_FUNCNAME_READSTREAM,
   DEFAULT_POOL_SIZE,
 } from './system_database';
@@ -25,6 +26,7 @@ import {
 import { buildEnqueueStatus, type EnqueueWorkflowOptions } from './enqueue_options';
 import {
   type GetEventOptions,
+  type GetResultOptions,
   type WorkflowHandleGetResultOptions,
   type WaitFirstOptions,
   type WaitAllOptions,
@@ -42,6 +44,7 @@ import {
   ReadStreamOffsetOptions,
 } from './dbos';
 import { readStreamCore, readStreamOffsetCore } from './streams';
+import { runWithAbortableDbRetries } from './context';
 import { DBOSJSON, DBOSSerializer, deserializeValue, serializeValue } from './serialization';
 import {
   forkWorkflow,
@@ -117,6 +120,117 @@ interface ClientSendOptions {
   shardKey?: string;
 }
 
+/**
+ * Options for a `DBOSClient` wait that its caller may give up on.
+ */
+export interface ClientWaitOptions {
+  /**
+   * Stops the wait when aborted: it stops polling the system database and rejects with the
+   * signal's reason. Pass `AbortSignal.timeout(ms)` to give up after a time, or combine signals
+   * with `AbortSignal.any`.
+   */
+  signal?: AbortSignal;
+}
+
+/**
+ * Options for `DBOSClient.getResult`.
+ */
+export interface ClientGetResultOptions extends GetResultOptions, ClientWaitOptions {}
+
+/**
+ * Options for `DBOSClient.getEvent`.
+ */
+export interface ClientGetEventOptions extends GetEventOptions, ClientWaitOptions {}
+
+/**
+ * How long `DBOSClient.waitFirst` and `waitAll` wait. Their timeout aborts the wait as
+ * `AbortSignal.timeout` would, rejecting with a `DOMException` named `TimeoutError`.
+ */
+interface ClientWaitTimeoutOptions extends ClientWaitOptions {
+  /** Timeout in seconds, after which the wait rejects with a `TimeoutError` */
+  timeoutSeconds?: number;
+  /** Absolute deadline as a UNIX epoch timestamp in milliseconds, after which the wait rejects with a `TimeoutError` */
+  deadlineEpochMS?: number;
+}
+
+/**
+ * Options for `DBOSClient.waitFirst`.
+ */
+export interface ClientWaitFirstOptions extends WaitFirstOptions, ClientWaitTimeoutOptions {}
+
+/**
+ * Options for `DBOSClient.waitAll`.
+ */
+export interface ClientWaitAllOptions extends WaitAllOptions, ClientWaitTimeoutOptions {}
+
+/**
+ * Options for `DBOSClient.readStream`.
+ */
+export interface ClientReadStreamOptions extends ReadStreamOptions, ClientWaitOptions {}
+
+/**
+ * Options for `DBOSClient.readStreamOffset`.
+ */
+export interface ClientReadStreamOffsetOptions extends ReadStreamOffsetOptions, ClientWaitOptions {}
+
+/**
+ * Run a system database wait that the caller's `signal`, or a timeout of `timeoutMS`, may abort. Once
+ * aborted, the wait rejects with the signal's reason (a `TimeoutError` for the timeout), and a lost
+ * database connection is not retried.
+ */
+async function abortableWait<T>(
+  options: { signal?: AbortSignal; timeoutMS?: number },
+  wait: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  const { signal: callerSignal, timeoutMS } = options;
+  if (callerSignal === undefined && timeoutMS === undefined) return await wait(undefined);
+  callerSignal?.throwIfAborted();
+  // One signal for both, with its listener and timer cleared once the wait ends, so a long-lived
+  // caller signal does not collect listeners.
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const onAbort = () => controller.abort(callerSignal!.reason);
+  callerSignal?.addEventListener('abort', onAbort, { once: true });
+  const timer =
+    timeoutMS === undefined
+      ? undefined
+      : setTimeout(
+          () => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+          timeoutMS,
+        );
+  try {
+    return await runWithAbortableDbRetries(signal, () => wait(signal));
+  } catch (e) {
+    // A wait cut short reports why, not whichever database error it was retrying.
+    if (signal.aborted) throw signal.reason;
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/** The milliseconds until a wait's timeout or deadline, if it has one. */
+function waitTimeoutMS(options: ClientWaitTimeoutOptions): number | undefined {
+  const timeoutSeconds = resolveTimeoutSeconds(options);
+  return timeoutSeconds === undefined ? undefined : timeoutSeconds * 1000;
+}
+
+/** A finished workflow's result, or the error it ended with. */
+async function reviveClientResult<R>(
+  workflowID: string,
+  res: SystemDatabaseStoredResult,
+  serializer: DBOSSerializer,
+): Promise<R> {
+  if (res.cancelled) {
+    throw new DBOSAwaitedWorkflowCancelledError(workflowID);
+  }
+  if (res.maxRecoveryAttemptsExceeded) {
+    throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(workflowID);
+  }
+  return await DBOSExecutor.reviveResultOrError<R>(res, serializer);
+}
+
 export class ClientHandle<R> implements WorkflowHandle<R> {
   constructor(
     readonly systemDatabase: SystemDatabase,
@@ -137,13 +251,7 @@ export class ClientHandle<R> implements WorkflowHandle<R> {
     const res = await bindShardKeys([[this.workflowID, this.shardKey]], () =>
       this.systemDatabase.awaitWorkflowResult(this.workflowID, undefined, undefined, undefined, pollingIntervalMs),
     );
-    if (res?.cancelled) {
-      throw new DBOSAwaitedWorkflowCancelledError(this.workflowID);
-    }
-    if (res?.maxRecoveryAttemptsExceeded) {
-      throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(this.workflowID);
-    }
-    return await DBOSExecutor.reviveResultOrError<R>(res!, this.systemDatabase.serializer);
+    return await reviveClientResult<R>(this.workflowID, res!, this.systemDatabase.serializer);
   }
 }
 
@@ -648,17 +756,50 @@ export class DBOSClient {
    * Retrieves an event published by workflowID for a given key.
    * @param workflowID - The ID of the workflow that published the event.
    * @param key - The key associated with the event you want to retrieve.
-   * @param options - {@link GetEventOptions} controlling timeout or deadline; if neither is set, times out after 60 seconds
-   * @returns A Promise that resolves with the event payload.
+   * @param options - {@link ClientGetEventOptions} controlling timeout or deadline (if neither is set, times out after 60 seconds),
+   *   and a `signal` that stops the wait when aborted
+   * @returns A Promise that resolves with the event payload, or `null` if it times out.
    */
-  async getEvent<T>(workflowID: string, key: string, options?: number | GetEventOptions): Promise<T | null> {
+  async getEvent<T>(workflowID: string, key: string, options?: number | ClientGetEventOptions): Promise<T | null> {
     const timeoutSeconds = resolveTimeoutSeconds(options);
     const pollingIntervalMs = resolvePollingIntervalMs(options);
     const shardKey = typeof options === 'object' ? options.shardKey : undefined;
-    const evt = await bindShardKeys([[workflowID, shardKey]], () =>
-      this.systemDatabase.getEvent(workflowID, key, timeoutSeconds ?? 60, undefined, pollingIntervalMs),
+    const evt = await abortableWait({ signal: typeof options === 'object' ? options.signal : undefined }, (signal) =>
+      bindShardKeys([[workflowID, shardKey]], () =>
+        this.systemDatabase.getEvent(workflowID, key, timeoutSeconds ?? 60, undefined, pollingIntervalMs, signal),
+      ),
     );
     return (await deserializeValue(evt.serializedValue, evt.serialization, this.serializer)) as T;
+  }
+
+  /**
+   * Waits for a workflow to finish and returns its result.
+   * @param workflowID - The ID of the workflow to wait for.
+   * @param options - {@link ClientGetResultOptions}: a timeout or deadline (by default, waits until the workflow
+   *   finishes), a `signal` that stops the wait when aborted, the polling interval, and the workflow's shard key
+   * @returns The workflow's return value, or `null` if it times out. Throws the workflow's error if it failed,
+   *   and the signal's reason if aborted.
+   */
+  async getResult<T>(workflowID: string, options: ClientGetResultOptions = {}): Promise<T | null> {
+    if (options.suspend) throw new DBOSError('A DBOSClient cannot suspend');
+    validateShardKey(options.shardKey);
+    const timeoutSeconds = resolveTimeoutSeconds(options);
+    const pollingIntervalMs = resolvePollingIntervalMs(options);
+    const res = await abortableWait({ signal: options.signal }, (signal) =>
+      bindShardKeys([[workflowID, options.shardKey]], () =>
+        this.systemDatabase.awaitWorkflowResult(
+          workflowID,
+          timeoutSeconds,
+          undefined,
+          undefined,
+          pollingIntervalMs,
+          undefined,
+          signal,
+        ),
+      ),
+    );
+    if (res === undefined) return null; // Timed out
+    return await reviveClientResult<T>(workflowID, res, this.systemDatabase.serializer);
   }
 
   /**
@@ -813,7 +954,18 @@ export class DBOSClient {
     );
   }
 
-  async waitFirst(handles: WorkflowHandle<unknown>[], options?: WaitFirstOptions): Promise<WorkflowHandle<unknown>> {
+  /**
+   * Waits for any one of the given workflows to finish and returns its handle.
+   * @param handles - Non-empty array of workflow handles to wait on
+   * @param options - {@link ClientWaitFirstOptions}: the polling interval, a timeout or deadline (by default, waits
+   *   until one finishes), and a `signal` that stops the wait when aborted
+   * @returns The first handle whose workflow has finished. Rejects with a `TimeoutError` at the timeout, and with the
+   *   signal's reason if aborted.
+   */
+  async waitFirst(
+    handles: WorkflowHandle<unknown>[],
+    options?: ClientWaitFirstOptions,
+  ): Promise<WorkflowHandle<unknown>> {
     if (options?.suspend) throw new DBOSError('A DBOSClient cannot suspend');
     const pollingIntervalMs = resolvePollingIntervalMs(options);
     if (handles.length === 0) {
@@ -826,22 +978,36 @@ export class DBOSClient {
       }
       handleMap.set(handle.workflowID, handle);
     }
-    const completedId = await bindShardKeys(
-      handles.map((h) => [h.workflowID, h.shardKey] as const),
-      () => this.systemDatabase.awaitFirstWorkflowId([...handleMap.keys()], undefined, pollingIntervalMs),
+    const waitOptions = { signal: options?.signal, timeoutMS: waitTimeoutMS(options ?? {}) };
+    const completedId = await abortableWait(waitOptions, (signal) =>
+      bindShardKeys(
+        handles.map((h) => [h.workflowID, h.shardKey] as const),
+        () => this.systemDatabase.awaitFirstWorkflowId([...handleMap.keys()], undefined, pollingIntervalMs, signal),
+      ),
     );
     return handleMap.get(completedId)!;
   }
 
-  async waitAll<R>(handles: WorkflowHandle<R>[], options?: WaitAllOptions): Promise<WorkflowHandle<R>[]> {
+  /**
+   * Waits for all of the given workflows to finish.
+   * @param handles - Array of workflow handles to wait on
+   * @param options - {@link ClientWaitAllOptions}: the polling interval, a timeout or deadline (by default, waits
+   *   until all finish), and a `signal` that stops the wait when aborted
+   * @returns The input handles, in the same order. Rejects with a `TimeoutError` at the timeout, and with the
+   *   signal's reason if aborted.
+   */
+  async waitAll<R>(handles: WorkflowHandle<R>[], options?: ClientWaitAllOptions): Promise<WorkflowHandle<R>[]> {
     if (handles.length === 0) {
       return [];
     }
     const pollingIntervalMs = resolvePollingIntervalMs(options);
     const workflowIds = [...new Set(handles.map((handle) => handle.workflowID))];
-    await bindShardKeys(
-      handles.map((h) => [h.workflowID, h.shardKey] as const),
-      () => this.systemDatabase.awaitWorkflowIds(workflowIds, undefined, pollingIntervalMs),
+    const waitOptions = { signal: options?.signal, timeoutMS: waitTimeoutMS(options ?? {}) };
+    await abortableWait(waitOptions, (signal) =>
+      bindShardKeys(
+        handles.map((h) => [h.workflowID, h.shardKey] as const),
+        () => this.systemDatabase.awaitWorkflowIds(workflowIds, undefined, pollingIntervalMs, signal),
+      ),
     );
     return handles;
   }
@@ -852,13 +1018,14 @@ export class DBOSClient {
    * yielding each value in order until the stream is closed or the workflow terminates.
    * @param workflowID - The ID of the workflow that wrote to the stream
    * @param key - The stream key to read from
-   * @param options - Optional settings, including the offset to start reading from
+   * @param options - Optional settings, including the offset to start reading from, and a `signal` that stops the
+   *   read when aborted (the generator then throws the signal's reason)
    * @returns An async generator that yields each value in the stream until the stream is closed
    */
   async *readStream<T>(
     workflowID: string,
     key: string,
-    options: ReadStreamOptions = {},
+    options: ClientReadStreamOptions = {},
   ): AsyncGenerator<T, void, unknown> {
     // A client never runs inside a workflow, so its reads are not checkpointed.
     yield* readStreamCore<T>(this.systemDatabase, this.serializer, workflowID, key, {
@@ -868,6 +1035,7 @@ export class DBOSClient {
       functionName: DBOS_FUNCNAME_READSTREAM,
       checkpoint: false,
       shardKey: options.shardKey,
+      signal: options.signal,
     });
   }
 
@@ -876,7 +1044,8 @@ export class DBOSClient {
    * @param workflowID - The ID of the workflow that wrote to the stream
    * @param key - The stream key to read from
    * @param offset - The offset to read
-   * @param options - Optional settings, including how long to wait for the value
+   * @param options - Optional settings, including how long to wait for the value, and a `signal` that stops the wait
+   *   when aborted (rejecting with the signal's reason)
    * @returns The value at the offset
    * @throws DBOSStreamTimeoutError - If the timeout passes, or the stream ends before reaching the offset.
    *   A replayed error is revived as a plain `Error`, so match it with `isStreamTimeoutError`, not `instanceof`.
@@ -885,7 +1054,7 @@ export class DBOSClient {
     workflowID: string,
     key: string,
     offset: number,
-    options: ReadStreamOffsetOptions = {},
+    options: ClientReadStreamOffsetOptions = {},
   ): Promise<T> {
     return await readStreamOffsetCore<T>(this.systemDatabase, this.serializer, workflowID, key, {
       offset: resolveStreamOffset({ ...options, offset }),
@@ -894,6 +1063,7 @@ export class DBOSClient {
       functionName: DBOS_FUNCNAME_READSTREAM,
       checkpoint: false,
       shardKey: options.shardKey,
+      signal: options.signal,
     });
   }
 

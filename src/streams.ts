@@ -33,6 +33,8 @@ export interface StreamReadParams {
   checkpoint: boolean;
   /** The shard key of the workflow whose stream is read; required on a sharded system database. */
   shardKey?: string;
+  /** Stops the read when aborted: it rejects with the signal's reason instead of reading or waiting again. */
+  signal?: AbortSignal;
 }
 
 // Returned by StreamReadCheckpointer.replay when a step has no recorded result and must be read live.
@@ -187,7 +189,7 @@ export async function* readStreamCore<T>(
   key: string,
   params: StreamReadParams,
 ): AsyncGenerator<T, void, unknown> {
-  const { pollingIntervalMs, timeoutMS, functionName } = params;
+  const { pollingIntervalMs, timeoutMS, functionName, signal } = params;
   let offset = params.offset;
   const checkpointer = params.checkpoint ? new StreamReadCheckpointer(sysdb, serializer, key, functionName) : undefined;
   // Bound per call, never across a yield, which would leak into the consumer's context.
@@ -219,6 +221,7 @@ export async function* readStreamCore<T>(
         // Register a listener before reading so a notification arriving between the
         // read and the wait below is not lost; a fresh promise per iteration gives
         // the "clear before reading" semantics.
+        signal?.throwIfAborted();
         let resolveNotification: () => void;
         const messagePromise = new Promise<void>((resolve) => {
           resolveNotification = resolve;
@@ -252,10 +255,13 @@ export async function* readStreamCore<T>(
           }
           await checkpointer?.checkCancelled();
           const { promise, cancel } = cancellableSleep(waitMs);
+          // An abort ends the sleep early; the next pass rejects with its reason.
+          signal?.addEventListener('abort', cancel, { once: true });
           try {
             await Promise.race([messagePromise, promise]);
           } finally {
             cancel();
+            signal?.removeEventListener('abort', cancel);
           }
         } finally {
           sysdb.streamsMap.deregisterCallback(cbr);

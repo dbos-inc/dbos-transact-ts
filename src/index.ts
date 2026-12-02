@@ -18,7 +18,17 @@ export {
 
 export type { StepReservation } from './dbos';
 
-export { DBOSClient, ClientStoreExternalObjectOptions } from './client';
+export {
+  DBOSClient,
+  ClientStoreExternalObjectOptions,
+  ClientWaitOptions,
+  ClientGetResultOptions,
+  ClientGetEventOptions,
+  ClientWaitFirstOptions,
+  ClientWaitAllOptions,
+  ClientReadStreamOptions,
+  ClientReadStreamOffsetOptions,
+} from './client';
 
 export type { ExternalObjectRef, ExternalStore } from './external_storage';
 

@@ -10,7 +10,7 @@ import {
   setWfAndChildrenToPending,
   testUnlessSharded,
 } from './helpers';
-import { Client, PoolConfig } from 'pg';
+import { Client, Pool, PoolConfig } from 'pg';
 import { spawnSync } from 'child_process';
 import {
   DBOSQueueDuplicatedError,
@@ -1442,6 +1442,161 @@ describe('DBOSClient', () => {
       const result = await handle.getResult();
       expect(result).toBe('42-test-{"first":"John","last":"Doe","age":30}');
     } finally {
+      await client.destroy();
+    }
+  });
+
+  // A wait the caller gives up on must stop polling, not just stop being awaited.
+  const clientQueries = (client: DBOSClient) =>
+    jest.spyOn((client as unknown as { systemDatabase: { pool: Pool } }).systemDatabase.pool, 'query');
+
+  // How long `promise` takes to settle, and how.
+  async function settle<T>(promise: Promise<T>): Promise<{ ms: number; value?: T; error?: unknown }> {
+    const start = Date.now();
+    try {
+      const value = await promise;
+      return { ms: Date.now() - start, value };
+    } catch (error) {
+      return { ms: Date.now() - start, error };
+    }
+  }
+
+  test('DBOSClient-getResult-timeout-and-signal', async () => {
+    const wfid = `client-getresult-signal-${Date.now()}`;
+    await DBOS.launch();
+    await registerTestQueue();
+    await DBOS.startWorkflow(ClientTest, { workflowID: wfid }).blockingWorkflow();
+    const done = `client-getresult-signal-done-${Date.now()}`;
+    await DBOS.startWorkflow(ClientTest, { workflowID: done })
+      .enqueueTest(42, 'test', { first: 'John', last: 'Doe', age: 30 })
+      .then((h) => h.getResult());
+
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      // A finished workflow's result, as from a handle.
+      await expect(client.getResult(done)).resolves.toBe('42-test-{"first":"John","last":"Doe","age":30}');
+
+      // A timeout returns null, as DBOS.getResult's does.
+      const timedOut = await settle(client.getResult(wfid, { timeoutSeconds: 0.3 }));
+      expect(timedOut.value).toBeNull();
+      expect(timedOut.ms).toBeLessThan(2000);
+      const atDeadline = await settle(client.getResult(wfid, { deadlineEpochMS: Date.now() + 300 }));
+      expect(atDeadline.value).toBeNull();
+
+      // An abort rejects with the signal's reason without waiting out the polling interval.
+      const controller = new AbortController();
+      const reason = new Error('gave up');
+      setTimeout(() => controller.abort(reason), 200);
+      const aborted = await settle(client.getResult(wfid, { signal: controller.signal, pollingIntervalMs: 10_000 }));
+      expect(aborted.error).toBe(reason);
+      expect(aborted.ms).toBeLessThan(2000);
+
+      // An unknown workflow ID polls until the signal gives up.
+      const unknown = await settle(client.getResult(`missing-${wfid}`, { signal: AbortSignal.timeout(200) }));
+      expect((unknown.error as Error).name).toBe('TimeoutError');
+
+      // An aborted signal rejects before querying.
+      const queries = clientQueries(client);
+      await expect(client.getResult(wfid, { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+      expect(queries).not.toHaveBeenCalled();
+
+      // Once aborted, the wait stops polling.
+      const stopped = new AbortController();
+      const waiting = client.getResult(wfid, { signal: stopped.signal, pollingIntervalMs: 20 });
+      await sleepms(200);
+      expect(queries).toHaveBeenCalled();
+      stopped.abort(reason);
+      await expect(waiting).rejects.toBe(reason);
+      const polled = queries.mock.calls.length;
+      await sleepms(200);
+      expect(queries.mock.calls.length).toBe(polled);
+      queries.mockRestore();
+    } finally {
+      await client.cancelWorkflow(wfid);
+      await client.destroy();
+    }
+  });
+
+  test('DBOSClient-waitFirst-waitAll-timeout-and-signal', async () => {
+    const wfid = `client-waitfirst-signal-${Date.now()}`;
+    await DBOS.launch();
+    await registerTestQueue();
+    await DBOS.startWorkflow(ClientTest, { workflowID: wfid }).blockingWorkflow();
+    const done = `client-waitfirst-signal-done-${Date.now()}`;
+    await DBOS.startWorkflow(ClientTest, { workflowID: done })
+      .enqueueTest(42, 'test', { first: 'John', last: 'Doe', age: 30 })
+      .then((h) => h.getResult());
+
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      const blocking = client.retrieveWorkflow(wfid);
+      const finished = client.retrieveWorkflow(done);
+      await expect(client.waitFirst([blocking, finished], { timeoutSeconds: 5 })).resolves.toBe(finished);
+      await expect(client.waitAll([finished], { timeoutSeconds: 5 })).resolves.toEqual([finished]);
+
+      // A timeout rejects with a TimeoutError, as AbortSignal.timeout does.
+      const first = await settle(client.waitFirst([blocking], { timeoutSeconds: 0.3, pollingIntervalMs: 10_000 }));
+      expect((first.error as Error).name).toBe('TimeoutError');
+      expect(first.ms).toBeLessThan(2000);
+      const all = await settle(
+        client.waitAll([blocking, finished], { deadlineEpochMS: Date.now() + 300, pollingIntervalMs: 10_000 }),
+      );
+      expect((all.error as Error).name).toBe('TimeoutError');
+      expect(all.ms).toBeLessThan(2000);
+
+      // The caller's signal and the timeout both apply.
+      const reason = new Error('gave up');
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(reason), 200);
+      await expect(
+        client.waitAll([blocking], { signal: controller.signal, timeoutSeconds: 60, pollingIntervalMs: 10_000 }),
+      ).rejects.toBe(reason);
+      await expect(client.waitFirst([blocking], { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+    } finally {
+      await client.cancelWorkflow(wfid);
+      await client.destroy();
+    }
+  });
+
+  test('DBOSClient-getEvent-and-readStream-signal', async () => {
+    const wfid = `client-event-signal-${Date.now()}`;
+    await DBOS.launch();
+    await registerTestQueue();
+    await DBOS.startWorkflow(ClientTest, { workflowID: wfid }).blockingWorkflow();
+
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      const reason = new Error('gave up');
+      const abortSoon = () => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(reason), 200);
+        return controller.signal;
+      };
+
+      const event = await settle(
+        client.getEvent(wfid, 'never-set', { timeoutSeconds: 60, pollingIntervalMs: 10_000, signal: abortSoon() }),
+      );
+      expect(event.error).toBe(reason);
+      expect(event.ms).toBeLessThan(2000);
+
+      const offset = await settle(
+        client.readStreamOffset(wfid, 'never-written', 0, { pollingIntervalMs: 10_000, signal: abortSoon() }),
+      );
+      expect(offset.error).toBe(reason);
+      expect(offset.ms).toBeLessThan(2000);
+
+      const values: unknown[] = [];
+      const stream = await settle(
+        (async () => {
+          for await (const value of client.readStream(wfid, 'never-written', { signal: abortSoon() })) {
+            values.push(value);
+          }
+        })(),
+      );
+      expect(stream.error).toBe(reason);
+      expect(values).toEqual([]);
+    } finally {
+      await client.cancelWorkflow(wfid);
       await client.destroy();
     }
   });

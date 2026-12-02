@@ -178,6 +178,12 @@ export function interruptibleSleep(ms: number, signal: AbortSignal): Promise<voi
   });
 }
 
+/** Sleep for `ms`, or until `signal` aborts if one is given. Never rejects: the caller checks the signal. */
+export async function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal) return await interruptibleSleep(ms, signal);
+  await sleepms(ms);
+}
+
 /** Quote a string as a SQL literal, as Postgres's quote_literal does, whatever standard_conforming_strings is. */
 export function quoteLiteral(value: string): string {
   if (value.includes('\\')) {
