@@ -719,6 +719,7 @@ export class DBOSClient {
     return new ClientHandle(this.systemDatabase, workflowID, options?.shardKey);
   }
 
+  // A step's callback runs outside the step context, so a method's step calls the others' bodies, not the methods.
   cancelWorkflow(workflowID: string, options?: CancelWorkflowsOptions): Promise<void> {
     return clientStep('DBOSClient.cancelWorkflow', () => this.#cancelWorkflows([workflowID], options));
   }
