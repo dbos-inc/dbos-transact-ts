@@ -629,4 +629,16 @@ describe('client-steps', () => {
     }
   });
 
+  test('a negative or zero enqueue delay enqueues at once; a positive one delays', async () => {
+    // Nothing dequeues this queue, so each workflow keeps the status its enqueue gave it.
+    const queueName = 'unconsumed_queue';
+    const statuses = async (delaySeconds: number) => {
+      const viaClient = await client.enqueue({ queueName, workflowName: 'csTarget', delaySeconds });
+      const viaStart = await DBOS.startWorkflow(targetWorkflow, { queueName, enqueueOptions: { delaySeconds } })();
+      return [(await viaClient.getStatus())?.status, (await viaStart.getStatus())?.status];
+    };
+    expect(await statuses(-1)).toEqual([StatusString.ENQUEUED, StatusString.ENQUEUED]);
+    expect(await statuses(0)).toEqual([StatusString.ENQUEUED, StatusString.ENQUEUED]);
+    expect(await statuses(60)).toEqual([StatusString.DELAYED, StatusString.DELAYED]);
+  });
 });
