@@ -24,6 +24,8 @@ import {
 } from './workflow';
 import { buildEnqueueStatus, type EnqueueWorkflowOptions } from './enqueue_options';
 import {
+  DBOS,
+  runInternalStep,
   type GetEventOptions,
   type WorkflowHandleGetResultOptions,
   type WaitFirstOptions,
@@ -80,6 +82,24 @@ import { bindShardKeys, validateShardKey } from './shard_keys';
 import { validateCrontab, validateTimezone } from './scheduler/crontab';
 import { logQueue, RegisterQueueOptions, WorkflowQueue } from './wfqueue';
 
+/** Run a client call as a step of the calling workflow when made from its body; anywhere else, run it directly. */
+function clientStep<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  return DBOS.isInWorkflow() ? runInternalStep(fn, name) : fn();
+}
+/** A clientStep for a call that returns a handle: the step records its workflow ID and shard key. */
+async function clientHandleStep<R>(
+  sysdb: SystemDatabase,
+  name: string,
+  fn: () => Promise<WorkflowHandle<R>>,
+): Promise<WorkflowHandle<R>> {
+  if (!DBOS.isInWorkflow()) return await fn();
+  const recorded = await runInternalStep(async () => {
+    const handle = await fn();
+    return { workflowID: handle.workflowID, shardKey: handle.shardKey };
+  }, name);
+  return new ClientHandle<R>(sysdb, recorded.workflowID, recorded.shardKey);
+}
+
 /**
  * Options for the `enqueue` methods of the DBOSClient: the options of `DBOS.enqueueWorkflowWithOptions`,
  * plus how to handle a deduplication collision.
@@ -126,25 +146,29 @@ export class ClientHandle<R> implements WorkflowHandle<R> {
   ) {}
 
   async getStatus(): Promise<WorkflowStatus | null> {
-    const status = await bindShardKeys([[this.workflowID, this.shardKey]], () =>
-      this.systemDatabase.getWorkflowStatus(this.workflowID),
-    );
-    return status ? toWorkflowStatus(status, this.systemDatabase.serializer) : null;
+    return await clientStep('DBOSClient.getStatus', async () => {
+      const status = await bindShardKeys([[this.workflowID, this.shardKey]], () =>
+        this.systemDatabase.getWorkflowStatus(this.workflowID),
+      );
+      return status ? toWorkflowStatus(status, this.systemDatabase.serializer) : null;
+    });
   }
 
   async getResult(options?: WorkflowHandleGetResultOptions): Promise<R> {
     if (options?.suspend) throw new DBOSError('A DBOSClient handle cannot suspend');
     const pollingIntervalMs = resolvePollingIntervalMs(options);
-    const res = await bindShardKeys([[this.workflowID, this.shardKey]], () =>
-      this.systemDatabase.awaitWorkflowResult(this.workflowID, undefined, undefined, undefined, pollingIntervalMs),
-    );
-    if (res?.cancelled) {
-      throw new DBOSAwaitedWorkflowCancelledError(this.workflowID);
-    }
-    if (res?.maxRecoveryAttemptsExceeded) {
-      throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(this.workflowID);
-    }
-    return await DBOSExecutor.reviveResultOrError<R>(res!, this.systemDatabase.serializer);
+    return await clientStep('DBOSClient.getResult', async () => {
+      const res = await bindShardKeys([[this.workflowID, this.shardKey]], () =>
+        this.systemDatabase.awaitWorkflowResult(this.workflowID, undefined, undefined, undefined, pollingIntervalMs),
+      );
+      if (res?.cancelled) {
+        throw new DBOSAwaitedWorkflowCancelledError(this.workflowID);
+      }
+      if (res?.maxRecoveryAttemptsExceeded) {
+        throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(this.workflowID);
+      }
+      return await DBOSExecutor.reviveResultOrError<R>(res!, this.systemDatabase.serializer);
+    });
   }
 }
 
@@ -513,18 +537,20 @@ export class DBOSClient {
 
     const updateExisting = onConflict === 'always_update';
     const record = { ...WorkflowQueue.recordFromParams(name, params), applicationName };
-    const inserted = await this.systemDatabase.upsertQueue(record, updateExisting);
-
-    const persisted = await this.systemDatabase.getQueue(name);
-    if (persisted === null) {
-      throw new Error(`Queue '${name}' missing from database after upsert`);
-    }
-    const queue = new WorkflowQueue(persisted, true, this.systemDatabase);
-    if (inserted) {
-      this.logger.info(`Registered new queue:`);
-      logQueue(this.logger, queue);
-    }
-    return queue;
+    // The step records the queue's configuration; a replay rebuilds the queue from it.
+    const persisted = await clientStep('DBOSClient.registerQueue', async () => {
+      const inserted = await this.systemDatabase.upsertQueue(record, updateExisting);
+      const persisted = await this.systemDatabase.getQueue(name);
+      if (persisted === null) {
+        throw new Error(`Queue '${name}' missing from database after upsert`);
+      }
+      if (inserted) {
+        this.logger.info(`Registered new queue:`);
+        logQueue(this.logger, new WorkflowQueue(persisted, true, this.systemDatabase));
+      }
+      return persisted;
+    });
+    return new WorkflowQueue(persisted, true, this.systemDatabase);
   }
 
   /** Retrieve a database-backed queue by name, or `null` if no row exists. */
@@ -535,7 +561,7 @@ export class DBOSClient {
 
   /** Delete a database-backed queue. Pending workflows on it are unrecoverable. */
   async deleteQueue(name: string): Promise<void> {
-    await this.systemDatabase.deleteQueue(name);
+    await clientStep('DBOSClient.deleteQueue', () => this.systemDatabase.deleteQueue(name));
   }
 
   /**
@@ -544,7 +570,7 @@ export class DBOSClient {
    * application's queues.
    */
   async listQueues(applicationName?: string | string[]): Promise<WorkflowQueue[]> {
-    const records = await this.systemDatabase.listQueues(applicationName);
+    const records = await clientStep('DBOSClient.listQueues', () => this.systemDatabase.listQueues(applicationName));
     return records.map((record) => new WorkflowQueue(record, true, this.systemDatabase));
   }
 
@@ -563,16 +589,18 @@ export class DBOSClient {
     idempotencyKey?: string,
     options?: ClientSendOptions,
   ): Promise<void> {
-    const sermsg = await serializeValue(message, this.serializer, options?.serializationType);
-    await this.systemDatabase.sendDirect(
-      destinationID,
-      sermsg.serializedValue,
-      topic,
-      sermsg.serialization,
-      idempotencyKey,
-      undefined,
-      options?.shardKey,
-    );
+    await clientStep('DBOSClient.send', async () => {
+      const sermsg = await serializeValue(message, this.serializer, options?.serializationType);
+      await this.systemDatabase.sendDirect(
+        destinationID,
+        sermsg.serializedValue,
+        topic,
+        sermsg.serialization,
+        idempotencyKey,
+        undefined,
+        options?.shardKey,
+      );
+    });
   }
 
   #externalStorageOrThrow(): enterprise.ExternalStorage {
@@ -591,14 +619,15 @@ export class DBOSClient {
    * @returns A ref to pass to `loadExternalObject`, or to a workflow as an input
    */
   async storeExternalObject<T>(value: T, options: ClientStoreExternalObjectOptions): Promise<ExternalObjectRef<T>> {
-    const storage = this.#externalStorageOrThrow();
-    return (await bindShardKeys([[options.ownerWorkflowID, options.shardKey]], () =>
-      storage.store(value, {
-        ownerWorkflowID: options.ownerWorkflowID,
-        serializationType: options.serializationType,
-        key: options.key,
-        storeID: options.storeID,
-      }),
+    return (await clientStep('DBOSClient.storeExternalObject', () =>
+      bindShardKeys([[options.ownerWorkflowID, options.shardKey]], () =>
+        this.#externalStorageOrThrow().store(value, {
+          ownerWorkflowID: options.ownerWorkflowID,
+          serializationType: options.serializationType,
+          key: options.key,
+          storeID: options.storeID,
+        }),
+      ),
     )) as ExternalObjectRef<T>;
   }
 
@@ -656,10 +685,12 @@ export class DBOSClient {
     const timeoutSeconds = resolveTimeoutSeconds(options);
     const pollingIntervalMs = resolvePollingIntervalMs(options);
     const shardKey = typeof options === 'object' ? options.shardKey : undefined;
-    const evt = await bindShardKeys([[workflowID, shardKey]], () =>
-      this.systemDatabase.getEvent(workflowID, key, timeoutSeconds ?? 60, undefined, pollingIntervalMs),
-    );
-    return (await deserializeValue(evt.serializedValue, evt.serialization, this.serializer)) as T;
+    return await clientStep('DBOSClient.getEvent', async () => {
+      const evt = await bindShardKeys([[workflowID, shardKey]], () =>
+        this.systemDatabase.getEvent(workflowID, key, timeoutSeconds ?? 60, undefined, pollingIntervalMs),
+      );
+      return (await deserializeValue(evt.serializedValue, evt.serialization, this.serializer)) as T;
+    });
   }
 
   /**
@@ -673,11 +704,15 @@ export class DBOSClient {
   }
 
   cancelWorkflow(workflowID: string, options?: CancelWorkflowsOptions): Promise<void> {
-    return this.cancelWorkflows([workflowID], options);
+    return clientStep('DBOSClient.cancelWorkflow', () => this.#cancelWorkflows([workflowID], options));
   }
 
   async cancelWorkflows(workflowIDs: string[], options?: CancelWorkflowsOptions): Promise<void> {
-    return await bindShardKeys(
+    return await clientStep('DBOSClient.cancelWorkflows', () => this.#cancelWorkflows(workflowIDs, options));
+  }
+
+  #cancelWorkflows(workflowIDs: string[], options?: CancelWorkflowsOptions): Promise<void> {
+    return bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       () => this.systemDatabase.cancelWorkflows(workflowIDs, options?.cancelChildren),
     );
@@ -687,32 +722,45 @@ export class DBOSClient {
     workflowID: string,
     options?: { queueName?: string; queuePartitionKey?: string; shardKey?: string },
   ): Promise<WorkflowHandle<Awaited<T>>> {
-    const handles = await this.resumeWorkflows<T>([workflowID], options);
-    return handles[0];
+    return await clientHandleStep(this.systemDatabase, 'DBOSClient.resumeWorkflow', async () => {
+      await this.#resumeWorkflows([workflowID], options);
+      return this.retrieveWorkflow<T>(workflowID, { shardKey: options?.shardKey });
+    });
   }
 
   async resumeWorkflows<T = unknown>(
     workflowIDs: string[],
     options?: { queueName?: string; queuePartitionKey?: string; shardKey?: string },
   ): Promise<WorkflowHandle<Awaited<T>>[]> {
-    await bindShardKeys(
-      workflowIDs.map((wid) => [wid, options?.shardKey] as const),
-      () => this.systemDatabase.resumeWorkflows(workflowIDs, options?.queueName, options?.queuePartitionKey),
-    );
+    await clientStep('DBOSClient.resumeWorkflows', () => this.#resumeWorkflows(workflowIDs, options));
     return workflowIDs.map((wfid) => this.retrieveWorkflow<T>(wfid, { shardKey: options?.shardKey }));
   }
 
+  #resumeWorkflows(
+    workflowIDs: string[],
+    options?: { queueName?: string; queuePartitionKey?: string; shardKey?: string },
+  ): Promise<void> {
+    return bindShardKeys(
+      workflowIDs.map((wid) => [wid, options?.shardKey] as const),
+      () => this.systemDatabase.resumeWorkflows(workflowIDs, options?.queueName, options?.queuePartitionKey),
+    );
+  }
+
   async setWorkflowPriority(workflowID: string, priority: number, options?: ShardKeyOptions): Promise<void> {
-    return await bindShardKeys([[workflowID, options?.shardKey]], () =>
-      this.systemDatabase.setWorkflowPriority(workflowID, priority),
+    return await clientStep('DBOSClient.setWorkflowPriority', () =>
+      bindShardKeys([[workflowID, options?.shardKey]], () =>
+        this.systemDatabase.setWorkflowPriority(workflowID, priority),
+      ),
     );
   }
 
   async setWorkflowDelay(workflowID: string, options: number | SetWorkflowDelayOptions): Promise<void> {
     const delayUntilEpochMS = resolveDelayEpochMS(options);
     const shardKey = typeof options === 'object' ? options.shardKey : undefined;
-    return await bindShardKeys([[workflowID, shardKey]], () =>
-      this.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS),
+    return await clientStep('DBOSClient.setWorkflowDelay', () =>
+      bindShardKeys([[workflowID, shardKey]], () =>
+        this.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS),
+      ),
     );
   }
 
@@ -721,13 +769,15 @@ export class DBOSClient {
     attributes: Record<string, unknown> | null,
     options?: UpdateWorkflowAttributesOptions,
   ): Promise<void> {
-    return await bindShardKeys([[workflowID, options?.shardKey]], () =>
-      this.systemDatabase.updateWorkflowAttributes(workflowID, attributes, options?.merge ?? false),
+    return await clientStep('DBOSClient.updateWorkflowAttributes', () =>
+      bindShardKeys([[workflowID, options?.shardKey]], () =>
+        this.systemDatabase.updateWorkflowAttributes(workflowID, attributes, options?.merge ?? false),
+      ),
     );
   }
 
   deleteWorkflow(workflowID: string, deleteChildren: boolean = false, options?: ShardKeyOptions): Promise<void> {
-    return this.deleteWorkflows([workflowID], deleteChildren, options);
+    return clientStep('DBOSClient.deleteWorkflow', () => this.#deleteWorkflows([workflowID], deleteChildren, options));
   }
 
   async deleteWorkflows(
@@ -735,7 +785,13 @@ export class DBOSClient {
     deleteChildren: boolean = false,
     options?: ShardKeyOptions,
   ): Promise<void> {
-    return await bindShardKeys(
+    return await clientStep('DBOSClient.deleteWorkflows', () =>
+      this.#deleteWorkflows(workflowIDs, deleteChildren, options),
+    );
+  }
+
+  #deleteWorkflows(workflowIDs: string[], deleteChildren: boolean, options?: ShardKeyOptions): Promise<void> {
+    return bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       () => this.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren),
     );
@@ -772,7 +828,9 @@ export class DBOSClient {
     workflowID: string,
     completedAt: number,
   ): Promise<WorkflowHandle<Awaited<T>>> {
-    await importArchivedWorkflow(this.systemDatabase, this.#workflowArchive, workflowID, completedAt);
+    await clientStep('DBOSClient.importArchivedWorkflow', () =>
+      importArchivedWorkflow(this.systemDatabase, this.#workflowArchive, workflowID, completedAt),
+    );
     return this.retrieveWorkflow<T>(workflowID);
   }
 
@@ -797,30 +855,36 @@ export class DBOSClient {
       shardKey?: string;
     },
   ): Promise<WorkflowHandle<Awaited<T>>> {
-    await bindShardKeys([[workflowID, options?.shardKey]], () =>
-      rewindWorkflow(this.systemDatabase, [], workflowID, options?.startStep ?? 0, options ?? {}),
+    await clientStep('DBOSClient.rewindWorkflow', () =>
+      bindShardKeys([[workflowID, options?.shardKey]], () =>
+        rewindWorkflow(this.systemDatabase, [], workflowID, options?.startStep ?? 0, options ?? {}),
+      ),
     );
     return this.retrieveWorkflow<T>(workflowID, { shardKey: options?.shardKey });
   }
 
   async getWorkflow(workflowID: string, options?: ShardKeyOptions): Promise<WorkflowStatus | undefined> {
-    return await bindShardKeys([[workflowID, options?.shardKey]], () => getWorkflow(this.systemDatabase, workflowID));
+    return await clientStep('DBOSClient.getWorkflow', () =>
+      bindShardKeys([[workflowID, options?.shardKey]], () => getWorkflow(this.systemDatabase, workflowID)),
+    );
   }
 
   listWorkflows(input: GetWorkflowsInput): Promise<WorkflowStatus[]> {
-    return listWorkflows(this.systemDatabase, input);
+    return clientStep('DBOSClient.listWorkflows', () => listWorkflows(this.systemDatabase, input));
   }
 
   listQueuedWorkflows(input: GetWorkflowsInput): Promise<WorkflowStatus[]> {
-    return listQueuedWorkflows(this.systemDatabase, input);
+    return clientStep('DBOSClient.listQueuedWorkflows', () => listQueuedWorkflows(this.systemDatabase, input));
   }
 
   async listWorkflowSteps(
     workflowID: string,
     options?: ListWorkflowStepsOptions & ShardKeyOptions,
   ): Promise<StepInfo[] | undefined> {
-    return await bindShardKeys([[workflowID, options?.shardKey]], () =>
-      listWorkflowSteps(this.systemDatabase, workflowID, true, options),
+    return await clientStep('DBOSClient.listWorkflowSteps', () =>
+      bindShardKeys([[workflowID, options?.shardKey]], () =>
+        listWorkflowSteps(this.systemDatabase, workflowID, true, options),
+      ),
     );
   }
 
@@ -837,9 +901,11 @@ export class DBOSClient {
       }
       handleMap.set(handle.workflowID, handle);
     }
-    const completedId = await bindShardKeys(
-      handles.map((h) => [h.workflowID, h.shardKey] as const),
-      () => this.systemDatabase.awaitFirstWorkflowId([...handleMap.keys()], undefined, pollingIntervalMs),
+    const completedId = await clientStep('DBOSClient.waitFirst', () =>
+      bindShardKeys(
+        handles.map((h) => [h.workflowID, h.shardKey] as const),
+        () => this.systemDatabase.awaitFirstWorkflowId([...handleMap.keys()], undefined, pollingIntervalMs),
+      ),
     );
     return handleMap.get(completedId)!;
   }
@@ -850,9 +916,11 @@ export class DBOSClient {
     }
     const pollingIntervalMs = resolvePollingIntervalMs(options);
     const workflowIds = [...new Set(handles.map((handle) => handle.workflowID))];
-    await bindShardKeys(
-      handles.map((h) => [h.workflowID, h.shardKey] as const),
-      () => this.systemDatabase.awaitWorkflowIds(workflowIds, undefined, pollingIntervalMs),
+    await clientStep('DBOSClient.waitAll', () =>
+      bindShardKeys(
+        handles.map((h) => [h.workflowID, h.shardKey] as const),
+        () => this.systemDatabase.awaitWorkflowIds(workflowIds, undefined, pollingIntervalMs),
+      ),
     );
     return handles;
   }
@@ -898,14 +966,17 @@ export class DBOSClient {
     offset: number,
     options: ReadStreamOffsetOptions = {},
   ): Promise<T> {
-    return await readStreamOffsetCore<T>(this.systemDatabase, this.serializer, workflowID, key, {
+    const params = {
       offset: resolveStreamOffset({ ...options, offset }),
       pollingIntervalMs: resolveStreamPollingIntervalMs(options) ?? this.systemDatabase.dbPollingIntervalStreamMs,
       timeoutMS: resolveStreamTimeoutMS(options),
       functionName: DBOS_FUNCNAME_READSTREAM,
       checkpoint: false,
       shardKey: options.shardKey,
-    });
+    };
+    return await clientStep('DBOSClient.readStreamOffset', () =>
+      readStreamOffsetCore<T>(this.systemDatabase, this.serializer, workflowID, key, params),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1059,11 +1130,13 @@ export class DBOSClient {
   // ==================== Application Versions ====================
 
   async listApplicationVersions(): Promise<VersionInfo[]> {
-    return this.systemDatabase.listApplicationVersions();
+    return clientStep('DBOSClient.listApplicationVersions', () => this.systemDatabase.listApplicationVersions());
   }
 
   async getLatestApplicationVersion(): Promise<VersionInfo> {
-    return this.systemDatabase.getLatestApplicationVersion();
+    return clientStep('DBOSClient.getLatestApplicationVersion', () =>
+      this.systemDatabase.getLatestApplicationVersion(),
+    );
   }
 
   /**
@@ -1094,6 +1167,8 @@ export class DBOSClient {
     newName: string,
     options: { batchSize?: number | null; adoptUnclaimedRows?: boolean } = {},
   ): Promise<ApplicationRowCounts> {
-    return await this.systemDatabase.renameApplication(oldName, newName, options);
+    return await clientStep('DBOSClient.renameApplication', () =>
+      this.systemDatabase.renameApplication(oldName, newName, options),
+    );
   }
 }

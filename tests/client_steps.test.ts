@@ -1,0 +1,282 @@
+import { randomUUID } from 'crypto';
+import { Client } from 'pg';
+import { DBOS, DBOSClient, StatusString } from '../src';
+import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
+import { buildEnqueueStatus, insertEnqueueStatus } from '../src/enqueue_options';
+import { DBOSJSON } from '../src/serialization';
+import { SystemDatabase } from '../src/system_database';
+import { DBOSWorkflowIDInUseError } from '../src/error';
+import { dbRetryConfig, globalParams } from '../src/utils';
+import {
+  generateDBOSTestConfig,
+  recoverWorkflow,
+  setUpDBOSTestSysDb,
+  setWfAndChildrenToPending,
+  usingSharding,
+} from './helpers';
+
+// Client calls made from a workflow body are steps of that workflow; anywhere else they run directly.
+describe('client-steps', () => {
+  let config: DBOSConfig;
+  let client: DBOSClient;
+
+  beforeAll(async () => {
+    config = generateDBOSTestConfig();
+    DBOS.setConfig(config);
+    await setUpDBOSTestSysDb(config);
+    await DBOS.launch();
+    client = await DBOSClient.create({ systemDatabaseUrl: config.systemDatabaseUrl! });
+  });
+
+  afterAll(async () => {
+    await client.destroy();
+    await DBOS.shutdown();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // The client's own system database, to count the calls it makes.
+  const clientSysdb = () => (client as unknown as { systemDatabase: SystemDatabase }).systemDatabase;
+  const stepsOf = async (workflowID: string) => (await DBOS.listWorkflowSteps(workflowID))!;
+  const replay = async (workflowID: string) => {
+    await setWfAndChildrenToPending(workflowID);
+    return await (await recoverWorkflow(workflowID)).getResult();
+  };
+
+  const targetWorkflow = DBOS.registerWorkflow(
+    async () => {
+      await DBOS.setEvent('key', 'value');
+      await DBOS.writeStream('stream', 'first');
+      await DBOS.writeStream('stream', 'second');
+      await DBOS.closeStream('stream');
+      return 'done';
+    },
+    { name: 'csTarget' },
+  );
+
+  DBOS.registerWorkflow(async (_at: Date, _ctx: unknown) => Promise.resolve(), {
+    name: 'csScheduled',
+  });
+
+  const aStep = DBOS.registerStep(async () => Promise.resolve('step'), { name: 'csStep' });
+
+  interface Targets {
+    workflowID: string;
+    queue: string;
+    schedule: string;
+  }
+
+  // Calls a client method from its body, catching its error, and returns the error's message if it threw.
+  let call: (t: Targets) => Promise<unknown> = () => Promise.resolve();
+  const callingWorkflow = DBOS.registerWorkflow(
+    async (t: Targets) => {
+      try {
+        await call(t);
+        return null;
+      } catch (e) {
+        return (e as Error).message;
+      }
+    },
+    { name: 'csCalling' },
+  );
+
+  // Returns what `call` returns, letting its error through.
+  const returningWorkflow = DBOS.registerWorkflow(async (t: Targets) => await call(t), { name: 'csReturning' });
+
+  // A step that calls a client method, catching its error, and returns the error's message if it threw.
+  let stepCall: (t: Targets) => Promise<unknown> = () => Promise.resolve();
+  const callingStep = DBOS.registerStep(
+    async (t: Targets) => {
+      try {
+        return await stepCall(t);
+      } catch (e) {
+        return (e as Error).message;
+      }
+    },
+    { name: 'csCallingStep' },
+  );
+  const steppingWorkflow = DBOS.registerWorkflow(async (t: Targets) => await callingStep(t), { name: 'csStepping' });
+
+  const YEARLY = '0 0 1 1 *';
+  const newTargets = async (): Promise<Targets> => {
+    const handle = await DBOS.startWorkflow(targetWorkflow)();
+    await handle.getResult();
+    const t = {
+      workflowID: handle.workflowID,
+      queue: `cs-queue-${randomUUID()}`,
+      schedule: `cs-sched-${randomUUID()}`,
+    };
+    await client.registerQueue(t.queue);
+    await client.createSchedule({ scheduleName: t.schedule, workflowName: 'csScheduled', schedule: YEARLY });
+    return t;
+  };
+
+  interface StepCase {
+    steps: string[];
+    call: (t: Targets) => Promise<unknown>;
+    // The error the call throws, recorded as the step's outcome.
+    error?: RegExp;
+    sharded?: false;
+  }
+
+  const cases: Record<string, StepCase> = {
+    getResult: { steps: ['DBOSClient.getResult'], call: (t) => client.retrieveWorkflow(t.workflowID).getResult() },
+    getStatus: { steps: ['DBOSClient.getStatus'], call: (t) => client.retrieveWorkflow(t.workflowID).getStatus() },
+    waitFirst: {
+      steps: ['DBOSClient.waitFirst'],
+      call: (t) => client.waitFirst([client.retrieveWorkflow(t.workflowID)]),
+    },
+    waitAll: { steps: ['DBOSClient.waitAll'], call: (t) => client.waitAll([client.retrieveWorkflow(t.workflowID)]) },
+    send: { steps: ['DBOSClient.send'], call: (t) => client.send(t.workflowID, 'message') },
+    getEvent: { steps: ['DBOSClient.getEvent'], call: (t) => client.getEvent(t.workflowID, 'key') },
+    cancelWorkflow: { steps: ['DBOSClient.cancelWorkflow'], call: (t) => client.cancelWorkflow(t.workflowID) },
+    cancelWorkflows: { steps: ['DBOSClient.cancelWorkflows'], call: (t) => client.cancelWorkflows([t.workflowID]) },
+    updateWorkflowAttributes: {
+      steps: ['DBOSClient.updateWorkflowAttributes'],
+      call: (t) => client.updateWorkflowAttributes(t.workflowID, { a: 1 }),
+    },
+    setWorkflowPriority: {
+      steps: ['DBOSClient.setWorkflowPriority'],
+      call: (t) => client.setWorkflowPriority(t.workflowID, 1),
+    },
+    setWorkflowDelay: { steps: ['DBOSClient.setWorkflowDelay'], call: (t) => client.setWorkflowDelay(t.workflowID, 1) },
+    deleteWorkflow: { steps: ['DBOSClient.deleteWorkflow'], call: (t) => client.deleteWorkflow(t.workflowID) },
+    deleteWorkflows: { steps: ['DBOSClient.deleteWorkflows'], call: (t) => client.deleteWorkflows([t.workflowID]) },
+    resumeWorkflow: { steps: ['DBOSClient.resumeWorkflow'], call: (t) => client.resumeWorkflow(t.workflowID) },
+    resumeWorkflows: { steps: ['DBOSClient.resumeWorkflows'], call: (t) => client.resumeWorkflows([t.workflowID]) },
+    rewindWorkflow: { steps: ['DBOSClient.rewindWorkflow'], call: (t) => client.rewindWorkflow(t.workflowID) },
+    importArchivedWorkflow: {
+      steps: ['DBOSClient.importArchivedWorkflow'],
+      call: (t) => client.importArchivedWorkflow(t.workflowID, 0),
+      error: /archive/i,
+    },
+    getWorkflow: { steps: ['DBOSClient.getWorkflow'], call: (t) => client.getWorkflow(t.workflowID) },
+    listWorkflows: {
+      steps: ['DBOSClient.listWorkflows'],
+      call: (t) => client.listWorkflows({ workflowIDs: [t.workflowID] }),
+    },
+    listQueuedWorkflows: { steps: ['DBOSClient.listQueuedWorkflows'], call: () => client.listQueuedWorkflows({}) },
+    listWorkflowSteps: { steps: ['DBOSClient.listWorkflowSteps'], call: (t) => client.listWorkflowSteps(t.workflowID) },
+    readStreamOffset: {
+      steps: ['DBOSClient.readStreamOffset'],
+      call: (t) => client.readStreamOffset(t.workflowID, 'stream', 0),
+    },
+    storeExternalObject: {
+      steps: ['DBOSClient.storeExternalObject'],
+      call: (t) => client.storeExternalObject('value', { ownerWorkflowID: t.workflowID }),
+      error: /External objects require externalStores/,
+    },
+    registerQueue: { steps: ['DBOSClient.registerQueue'], call: (t) => client.registerQueue(`${t.queue}-registered`) },
+    deleteQueue: { steps: ['DBOSClient.deleteQueue'], call: (t) => client.deleteQueue(t.queue) },
+    listQueues: { steps: ['DBOSClient.listQueues'], call: () => client.listQueues() },
+    listApplicationVersions: {
+      steps: ['DBOSClient.listApplicationVersions'],
+      call: () => client.listApplicationVersions(),
+    },
+    getLatestApplicationVersion: {
+      steps: ['DBOSClient.getLatestApplicationVersion'],
+      call: () => client.getLatestApplicationVersion(),
+    },
+    renameApplication: {
+      steps: ['DBOSClient.renameApplication'],
+      call: () => client.renameApplication('client-steps-old-app', 'client-steps-app'),
+      // A sharded system database does not support renaming an application.
+      sharded: false,
+    },
+  };
+
+  test.each(Object.keys(cases))('%s from a workflow body is a step', async (name) => {
+    const c = cases[name];
+    if (usingSharding() && c.sharded === false) return;
+    const t = await newTargets();
+    call = c.call;
+    const handle = await DBOS.startWorkflow(callingWorkflow)(t);
+    const thrown = await handle.getResult();
+    if (c.error) {
+      expect(thrown).toMatch(c.error);
+    } else {
+      expect(thrown).toBeNull();
+    }
+    const steps = await stepsOf(handle.workflowID);
+    expect(steps.map((s) => s.name)).toEqual(c.steps);
+    expect(steps.map((s) => s.functionID)).toEqual(c.steps.map((_, i) => i));
+    expect(steps.map((s) => s.error?.message ?? null)).toEqual(c.steps.map(() => (c.error ? thrown : null)));
+
+
+  test('a replay returns the recorded result and makes no call; a call from a step is no step of its own', async () => {
+    const t = await newTargets();
+    const listWorkflows = jest.spyOn(clientSysdb(), 'listWorkflows');
+    stepCall = async (targets) => (await client.listWorkflows({ workflowIDs: [targets.workflowID] })).length;
+    call = async (targets) => {
+      const found = await client.listWorkflows({ workflowIDs: [targets.workflowID] });
+      expect(await callingStep(targets)).toBe(1);
+      return found.map((w) => w.workflowID);
+    };
+    const handle = await DBOS.startWorkflow(returningWorkflow)(t);
+    expect(await handle.getResult()).toEqual([t.workflowID]);
+    expect(listWorkflows).toHaveBeenCalledTimes(2);
+    const steps = await stepsOf(handle.workflowID);
+    expect(steps.map((s) => [s.functionID, s.name])).toEqual([
+      [0, 'DBOSClient.listWorkflows'],
+      [1, 'csCallingStep'],
+    ]);
+    expect((steps[0].output as { workflowID: string }[]).map((w) => w.workflowID)).toEqual([t.workflowID]);
+
+    listWorkflows.mockClear();
+    expect(await replay(handle.workflowID)).toEqual([t.workflowID]);
+    expect(listWorkflows).not.toHaveBeenCalled();
+
+    // A failing call is recorded as the step's error, and a replay rethrows it without calling again.
+    listWorkflows.mockRejectedValue(new Error('listing failed'));
+    call = () => client.listWorkflows({});
+    const failed = await DBOS.startWorkflow(callingWorkflow)(t);
+    expect(await failed.getResult()).toBe('listing failed');
+    expect(listWorkflows).toHaveBeenCalledTimes(1);
+    expect((await stepsOf(failed.workflowID)).map((s) => [s.name, s.error?.message])).toEqual([
+      ['DBOSClient.listWorkflows', 'listing failed'],
+    ]);
+    listWorkflows.mockRestore();
+    const replayed = jest.spyOn(clientSysdb(), 'listWorkflows');
+    expect(await replay(failed.workflowID)).toBe('listing failed');
+    expect(replayed).not.toHaveBeenCalled();
+  });
+
+  test('a handle a step returns is rebuilt from the recorded ID', async () => {
+    const t = await newTargets();
+    const resume = jest.spyOn(clientSysdb(), 'resumeWorkflows');
+    call = async (targets) => {
+      const handle = await client.resumeWorkflow(targets.workflowID);
+      expect(await handle.getResult()).toBe('done');
+      return handle.workflowID;
+    };
+    const handle = await DBOS.startWorkflow(returningWorkflow)(t);
+    expect(await handle.getResult()).toBe(t.workflowID);
+    expect((await stepsOf(handle.workflowID)).map((s) => s.name)).toEqual([
+      'DBOSClient.resumeWorkflow',
+      'DBOSClient.getResult',
+    ]);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(await replay(handle.workflowID)).toBe(t.workflowID);
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  test('registerQueue from a workflow is rebuilt from its step on replay', async () => {
+    const name = `cs-recorded-${randomUUID()}`;
+    const upserts = jest.spyOn(clientSysdb(), 'upsertQueue');
+    call = async () => {
+      const queue = await client.registerQueue(name, { workerConcurrency: 3 });
+      return queue.workerConcurrency;
+    };
+    const handle = await DBOS.startWorkflow(returningWorkflow)(await newTargets());
+    expect(await handle.getResult()).toBe(3);
+    expect((await stepsOf(handle.workflowID)).map((s) => s.name)).toEqual(['DBOSClient.registerQueue']);
+
+    await client.registerQueue(name, { workerConcurrency: 4 });
+    upserts.mockClear();
+    expect(await replay(handle.workflowID)).toBe(3);
+    expect(upserts).not.toHaveBeenCalled();
+  });
+
+});
