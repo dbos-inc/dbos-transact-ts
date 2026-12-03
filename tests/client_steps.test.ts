@@ -171,6 +171,27 @@ describe('client-steps', () => {
     registerQueue: { steps: ['DBOSClient.registerQueue'], call: (t) => client.registerQueue(`${t.queue}-registered`) },
     deleteQueue: { steps: ['DBOSClient.deleteQueue'], call: (t) => client.deleteQueue(t.queue) },
     listQueues: { steps: ['DBOSClient.listQueues'], call: () => client.listQueues() },
+    createSchedule: {
+      steps: ['DBOSClient.createSchedule'],
+      call: (t) =>
+        client.createSchedule({ scheduleName: `${t.schedule}-created`, workflowName: 'csScheduled', schedule: YEARLY }),
+    },
+    listSchedules: { steps: ['DBOSClient.listSchedules'], call: () => client.listSchedules() },
+    getSchedule: { steps: ['DBOSClient.getSchedule'], call: (t) => client.getSchedule(t.schedule) },
+    deleteSchedule: { steps: ['DBOSClient.deleteSchedule'], call: (t) => client.deleteSchedule(t.schedule) },
+    pauseSchedule: { steps: ['DBOSClient.pauseSchedule'], call: (t) => client.pauseSchedule(t.schedule) },
+    resumeSchedule: { steps: ['DBOSClient.resumeSchedule'], call: (t) => client.resumeSchedule(t.schedule) },
+    updateSchedule: {
+      steps: ['DBOSClient.updateSchedule'],
+      call: (t) => client.updateSchedule(t.schedule, { schedule: YEARLY }),
+    },
+    applySchedules: {
+      steps: ['DBOSClient.applySchedules'],
+      call: (t) =>
+        client.applySchedules([
+          { scheduleName: `${t.schedule}-applied`, workflowName: 'csScheduled', schedule: YEARLY },
+        ]),
+    },
     listApplicationVersions: {
       steps: ['DBOSClient.listApplicationVersions'],
       call: () => client.listApplicationVersions(),
@@ -178,6 +199,10 @@ describe('client-steps', () => {
     getLatestApplicationVersion: {
       steps: ['DBOSClient.getLatestApplicationVersion'],
       call: () => client.getLatestApplicationVersion(),
+    },
+    setLatestApplicationVersion: {
+      steps: ['DBOSClient.setLatestApplicationVersion'],
+      call: () => client.setLatestApplicationVersion(globalParams.appVersion),
     },
     renameApplication: {
       steps: ['DBOSClient.renameApplication'],
@@ -277,6 +302,92 @@ describe('client-steps', () => {
     upserts.mockClear();
     expect(await replay(handle.workflowID)).toBe(3);
     expect(upserts).not.toHaveBeenCalled();
+  });
+
+  test('concurrent client calls in a workflow body take their step IDs in call order', async () => {
+    const t = await newTargets();
+    const created = `cs-sched-${randomUUID()}`;
+    const steps = [
+      'DBOSClient.createSchedule',
+      'DBOSClient.listQueues',
+      'DBOSClient.updateSchedule',
+      'DBOSClient.listQueues',
+      'DBOSClient.applySchedules',
+      'DBOSClient.listQueues',
+    ];
+    call = async (targets) =>
+      await Promise.all([
+        client.createSchedule({ scheduleName: created, workflowName: 'csScheduled', schedule: YEARLY, context: 1 }),
+        client.listQueues(),
+        client.updateSchedule(targets.schedule, { context: 2 }),
+        client.listQueues(),
+        client.applySchedules([
+          { scheduleName: `${created}-applied`, workflowName: 'csScheduled', schedule: YEARLY, context: 3 },
+        ]),
+        client.listQueues(),
+      ]);
+    const handle = await DBOS.startWorkflow(callingWorkflow)(t);
+    expect(await handle.getResult()).toBeNull();
+    expect((await stepsOf(handle.workflowID)).map((s) => [s.name, s.functionID])).toEqual(
+      steps.map((name, i) => [name, i]),
+    );
+    expect(await replay(handle.workflowID)).toBeNull();
+  });
+
+  // Each call, and the system database method that drops its connection once.
+  const retried: Record<string, { sysdbMethod: string; call: (t: Targets) => Promise<unknown>; sharded?: false }> = {
+    updateSchedule: {
+      sysdbMethod: 'updateSchedule',
+      call: (t) => client.updateSchedule(t.schedule, { context: 'updated' }),
+    },
+    registerQueue: { sysdbMethod: 'upsertQueue', call: (t) => client.registerQueue(`${t.queue}-registered`) },
+    deleteQueue: { sysdbMethod: 'deleteQueue', call: (t) => client.deleteQueue(t.queue) },
+    listQueues: { sysdbMethod: 'listQueues', call: () => client.listQueues() },
+    listApplicationVersions: { sysdbMethod: 'listApplicationVersions', call: () => client.listApplicationVersions() },
+    renameApplication: {
+      sysdbMethod: 'renameApplication',
+      call: () => client.renameApplication('client-steps-old-app', 'client-steps-app'),
+      // A sharded system database does not support renaming an application.
+      sharded: false,
+    },
+  };
+
+  test.each(Object.keys(retried))('%s retries a dropped connection within a workflow, steps included', async (name) => {
+    const r = retried[name];
+    if (usingSharding() && r.sharded === false) return;
+    const saved = dbRetryConfig.initialBackoffSec;
+    dbRetryConfig.initialBackoffSec = 0.05;
+    try {
+      // Created before the connection drops: newTargets registers a queue itself.
+      const bodyTargets = await newTargets();
+      const stepTargets = await newTargets();
+      const sysdb = clientSysdb() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      const real = sysdb[r.sysdbMethod].bind(sysdb);
+      let failures = 0;
+      jest.spyOn(sysdb, r.sysdbMethod).mockImplementation(async (...args: unknown[]) => {
+        if (failures++ === 0) throw new Error('read ECONNRESET');
+        return await real(...args);
+      });
+
+      call = r.call;
+      const body = await DBOS.startWorkflow(callingWorkflow)(bodyTargets);
+      expect(await body.getResult()).toBeNull();
+      expect((await stepsOf(body.workflowID)).map((s) => [s.name, s.error?.message ?? null])).toEqual([
+        [`DBOSClient.${name}`, null],
+      ]);
+      expect(failures).toBe(2);
+
+      failures = 0;
+      stepCall = async (targets) => {
+        await r.call(targets);
+        return 'done';
+      };
+      const stepped = await DBOS.startWorkflow(steppingWorkflow)(stepTargets);
+      expect(await stepped.getResult()).toBe('done');
+      expect(failures).toBe(2);
+    } finally {
+      dbRetryConfig.initialBackoffSec = saved;
+    }
   });
 
 });

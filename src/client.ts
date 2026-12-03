@@ -86,6 +86,11 @@ import { logQueue, RegisterQueueOptions, WorkflowQueue } from './wfqueue';
 function clientStep<T>(name: string, fn: () => Promise<T>): Promise<T> {
   return DBOS.isInWorkflow() ? runInternalStep(fn, name) : fn();
 }
+
+/** A clientStep that retries transient database errors within a workflow, steps included, where a recorded error recurs on every replay. */
+function retriedClientStep<T>(sysdb: SystemDatabase, name: string, fn: () => Promise<T>): Promise<T> {
+  return clientStep(name, DBOS.isWithinWorkflow() ? () => sysdb.withDbRetry(fn) : fn);
+}
 /** A clientStep for a call that returns a handle: the step records its workflow ID and shard key. */
 async function clientHandleStep<R>(
   sysdb: SystemDatabase,
@@ -538,7 +543,7 @@ export class DBOSClient {
     const updateExisting = onConflict === 'always_update';
     const record = { ...WorkflowQueue.recordFromParams(name, params), applicationName };
     // The step records the queue's configuration; a replay rebuilds the queue from it.
-    const persisted = await clientStep('DBOSClient.registerQueue', async () => {
+    const persisted = await retriedClientStep(this.systemDatabase, 'DBOSClient.registerQueue', async () => {
       const inserted = await this.systemDatabase.upsertQueue(record, updateExisting);
       const persisted = await this.systemDatabase.getQueue(name);
       if (persisted === null) {
@@ -561,7 +566,7 @@ export class DBOSClient {
 
   /** Delete a database-backed queue. Pending workflows on it are unrecoverable. */
   async deleteQueue(name: string): Promise<void> {
-    await clientStep('DBOSClient.deleteQueue', () => this.systemDatabase.deleteQueue(name));
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.deleteQueue', () => this.systemDatabase.deleteQueue(name));
   }
 
   /**
@@ -570,7 +575,9 @@ export class DBOSClient {
    * application's queues.
    */
   async listQueues(applicationName?: string | string[]): Promise<WorkflowQueue[]> {
-    const records = await clientStep('DBOSClient.listQueues', () => this.systemDatabase.listQueues(applicationName));
+    const records = await retriedClientStep(this.systemDatabase, 'DBOSClient.listQueues', () =>
+      this.systemDatabase.listQueues(applicationName),
+    );
     return records.map((record) => new WorkflowQueue(record, true, this.systemDatabase));
   }
 
@@ -1001,22 +1008,24 @@ export class DBOSClient {
     if (options.options?.cronTimezone) {
       validateTimezone(options.options.cronTimezone);
     }
-    const schedInternal: WorkflowScheduleInternal = {
-      scheduleId: createScheduleId(),
-      scheduleName: options.scheduleName,
-      workflowName: options.workflowName,
-      workflowClassName: options.workflowClassName ?? '',
-      schedule: options.schedule,
-      status: 'ACTIVE',
-      context: await this.serializer.stringify(options.context),
-      lastFiredAt: null,
-      automaticBackfill: options.options?.automaticBackfill ?? false,
-      cronTimezone: options.options?.cronTimezone ?? null,
-      queueName: options.options?.queueName ?? null,
-      applicationName: options.applicationName ?? this.systemDatabase.appName,
-      shardKey: options.options?.shardKey,
-    };
-    await this.systemDatabase.createSchedule(schedInternal);
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.createSchedule', async () => {
+      const schedInternal: WorkflowScheduleInternal = {
+        scheduleId: createScheduleId(),
+        scheduleName: options.scheduleName,
+        workflowName: options.workflowName,
+        workflowClassName: options.workflowClassName ?? '',
+        schedule: options.schedule,
+        status: 'ACTIVE',
+        context: await this.serializer.stringify(options.context),
+        lastFiredAt: null,
+        automaticBackfill: options.options?.automaticBackfill ?? false,
+        cronTimezone: options.options?.cronTimezone ?? null,
+        queueName: options.options?.queueName ?? null,
+        applicationName: options.applicationName ?? this.systemDatabase.appName,
+        shardKey: options.options?.shardKey,
+      };
+      await this.systemDatabase.createSchedule(schedInternal);
+    });
   }
 
   /**
@@ -1030,25 +1039,35 @@ export class DBOSClient {
     scheduleNamePrefix?: string | string[];
     applicationName?: string | string[];
   }): Promise<WorkflowSchedule[]> {
-    const results = await this.systemDatabase.listSchedules(filters);
-    return await Promise.all(results.map((r) => toWorkflowSchedule(r, this.serializer)));
+    return await retriedClientStep(this.systemDatabase, 'DBOSClient.listSchedules', async () => {
+      const results = await this.systemDatabase.listSchedules(filters);
+      return await Promise.all(results.map((r) => toWorkflowSchedule(r, this.serializer)));
+    });
   }
 
   async getSchedule(name: string): Promise<WorkflowSchedule | null> {
-    const result = await this.systemDatabase.getSchedule(name);
-    return result ? await toWorkflowSchedule(result, this.serializer) : null;
+    return await retriedClientStep(this.systemDatabase, 'DBOSClient.getSchedule', async () => {
+      const result = await this.systemDatabase.getSchedule(name);
+      return result ? await toWorkflowSchedule(result, this.serializer) : null;
+    });
   }
 
   async deleteSchedule(name: string): Promise<void> {
-    await this.systemDatabase.deleteSchedule(name);
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.deleteSchedule', () =>
+      this.systemDatabase.deleteSchedule(name),
+    );
   }
 
   async pauseSchedule(name: string): Promise<void> {
-    await this.systemDatabase.setScheduleStatus(name, 'PAUSED');
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.pauseSchedule', () =>
+      this.systemDatabase.setScheduleStatus(name, 'PAUSED'),
+    );
   }
 
   async resumeSchedule(name: string): Promise<void> {
-    await this.systemDatabase.setScheduleStatus(name, 'ACTIVE');
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.resumeSchedule', () =>
+      this.systemDatabase.setScheduleStatus(name, 'ACTIVE'),
+    );
   }
 
   async updateSchedule(
@@ -1068,13 +1087,15 @@ export class DBOSClient {
       validateTimezone(updates.cronTimezone);
     }
     // Only the keys the caller provided are updated. An `undefined` value leaves a field unchanged; `null` clears a nullable field. Including `context` (even as `undefined`) sets it, since `undefined` is a valid empty context.
-    const internalUpdates: WorkflowScheduleUpdate = {};
-    if (updates.schedule !== undefined) internalUpdates.schedule = updates.schedule;
-    if ('context' in updates) internalUpdates.context = await this.serializer.stringify(updates.context);
-    if (updates.automaticBackfill !== undefined) internalUpdates.automaticBackfill = updates.automaticBackfill;
-    if (updates.cronTimezone !== undefined) internalUpdates.cronTimezone = updates.cronTimezone;
-    if (updates.queueName !== undefined) internalUpdates.queueName = updates.queueName;
-    await this.systemDatabase.updateSchedule(name, internalUpdates);
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.updateSchedule', async () => {
+      const internalUpdates: WorkflowScheduleUpdate = {};
+      if (updates.schedule !== undefined) internalUpdates.schedule = updates.schedule;
+      if ('context' in updates) internalUpdates.context = await this.serializer.stringify(updates.context);
+      if (updates.automaticBackfill !== undefined) internalUpdates.automaticBackfill = updates.automaticBackfill;
+      if (updates.cronTimezone !== undefined) internalUpdates.cronTimezone = updates.cronTimezone;
+      if (updates.queueName !== undefined) internalUpdates.queueName = updates.queueName;
+      await this.systemDatabase.updateSchedule(name, internalUpdates);
+    });
   }
 
   async applySchedules(
@@ -1091,29 +1112,33 @@ export class DBOSClient {
       shardKey?: string;
     }>,
   ): Promise<void> {
-    const internals: WorkflowScheduleInternal[] = [];
     for (const sched of schedules) {
       validateCrontab(sched.schedule);
       if (sched.cronTimezone) {
         validateTimezone(sched.cronTimezone);
       }
-      internals.push({
-        scheduleId: createScheduleId(),
-        scheduleName: sched.scheduleName,
-        workflowName: sched.workflowName,
-        workflowClassName: sched.workflowClassName ?? '',
-        schedule: sched.schedule,
-        status: 'ACTIVE',
-        context: await this.serializer.stringify(sched.context),
-        lastFiredAt: null,
-        automaticBackfill: sched.automaticBackfill ?? false,
-        cronTimezone: sched.cronTimezone ?? null,
-        queueName: sched.queueName ?? null,
-        applicationName: sched.applicationName ?? this.systemDatabase.appName,
-        shardKey: sched.shardKey,
-      });
     }
-    await this.systemDatabase.applySchedules(internals);
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.applySchedules', async () => {
+      const internals: WorkflowScheduleInternal[] = [];
+      for (const sched of schedules) {
+        internals.push({
+          scheduleId: createScheduleId(),
+          scheduleName: sched.scheduleName,
+          workflowName: sched.workflowName,
+          workflowClassName: sched.workflowClassName ?? '',
+          schedule: sched.schedule,
+          status: 'ACTIVE',
+          context: await this.serializer.stringify(sched.context),
+          lastFiredAt: null,
+          automaticBackfill: sched.automaticBackfill ?? false,
+          cronTimezone: sched.cronTimezone ?? null,
+          queueName: sched.queueName ?? null,
+          applicationName: sched.applicationName ?? this.systemDatabase.appName,
+          shardKey: sched.shardKey,
+        });
+      }
+      await this.systemDatabase.applySchedules(internals);
+    });
   }
 
   async triggerSchedule(name: string): Promise<WorkflowHandle<unknown>> {
@@ -1130,7 +1155,9 @@ export class DBOSClient {
   // ==================== Application Versions ====================
 
   async listApplicationVersions(): Promise<VersionInfo[]> {
-    return clientStep('DBOSClient.listApplicationVersions', () => this.systemDatabase.listApplicationVersions());
+    return retriedClientStep(this.systemDatabase, 'DBOSClient.listApplicationVersions', () =>
+      this.systemDatabase.listApplicationVersions(),
+    );
   }
 
   async getLatestApplicationVersion(): Promise<VersionInfo> {
@@ -1145,7 +1172,9 @@ export class DBOSClient {
    * global, so promoting one registered by a different application throws.
    */
   async setLatestApplicationVersion(versionName: string, options?: { applicationName?: string }): Promise<void> {
-    await this.systemDatabase.updateApplicationVersionTimestamp(versionName, Date.now(), options?.applicationName);
+    await retriedClientStep(this.systemDatabase, 'DBOSClient.setLatestApplicationVersion', () =>
+      this.systemDatabase.updateApplicationVersionTimestamp(versionName, Date.now(), options?.applicationName),
+    );
   }
 
   // ==================== Application Rename ====================
@@ -1167,7 +1196,7 @@ export class DBOSClient {
     newName: string,
     options: { batchSize?: number | null; adoptUnclaimedRows?: boolean } = {},
   ): Promise<ApplicationRowCounts> {
-    return await clientStep('DBOSClient.renameApplication', () =>
+    return await retriedClientStep(this.systemDatabase, 'DBOSClient.renameApplication', () =>
       this.systemDatabase.renameApplication(oldName, newName, options),
     );
   }
