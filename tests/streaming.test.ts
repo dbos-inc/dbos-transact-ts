@@ -2013,9 +2013,8 @@ describe('dbos-client-streaming-tests', () => {
   });
 
   test('client-read-stream-offset-and-checkpointing', async () => {
-    // The client reads a single offset, waits for one the stream never reaches, and -- because it
-    // reads its own system database, which knows nothing of the workflow that happens to be calling
-    // -- records no steps even when a workflow calls it.
+    // The client reads a single offset and waits for one the stream never reaches. Called from a
+    // workflow, each value read is a step of that workflow, and so is the offset read.
     const streamKey = 'client_offset_stream';
     const writerWorkflow = DBOS.registerWorkflow(
       async () => {
@@ -2053,7 +2052,12 @@ describe('dbos-client-streaming-tests', () => {
     await DBOS.withNextWorkflowID(readerID, async () => {
       expect(await readerWorkflow(wfid)).toEqual([['v0', 'v1'], 'v1']);
     });
-    expect(await DBOS.listWorkflowSteps(readerID)).toEqual([]);
+    expect((await DBOS.listWorkflowSteps(readerID))!.map((s) => s.name)).toEqual([
+      'DBOSClient.readStream',
+      'DBOSClient.readStream',
+      'DBOSClient.readStream',
+      'DBOSClient.readStreamOffset',
+    ]);
   });
 
   test('client-read-stream-timeout', async () => {

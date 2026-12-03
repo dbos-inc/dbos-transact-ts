@@ -29,8 +29,10 @@ export interface StreamReadParams {
   /** How long to wait for each value; the clock restarts every time one is delivered. */
   timeoutMS?: number;
   functionName: string;
-  /** Whether a read from a workflow is recorded as a step. Client reads never are. */
+  /** Whether a read from a workflow is recorded as a step. */
   checkpoint: boolean;
+  /** The calling workflow's database and serializer, when they differ from the stream's, as for a client read. */
+  checkpointTo?: { sysdb: SystemDatabase; serializer: DBOSSerializer };
   /** The shard key of the workflow whose stream is read; required on a sharded system database. */
   shardKey?: string;
 }
@@ -45,8 +47,8 @@ const STREAM_CANCEL_CHECK_INTERVAL_MS = 1000;
  * Checkpoints the values a workflow reads from a stream, one step per value.
  *
  * A replayed reader re-yields its recorded values instead of re-reading a stream that may have
- * advanced since, so it observes the sequence it originally did. Reads from a step, from a client,
- * or from outside a workflow are not recorded.
+ * advanced since, so it observes the sequence it originally did. Reads from a step or from outside a
+ * workflow are not recorded.
  */
 class StreamReadCheckpointer {
   #ctx: DBOSLocalCtx | undefined = undefined;
@@ -189,7 +191,14 @@ export async function* readStreamCore<T>(
 ): AsyncGenerator<T, void, unknown> {
   const { pollingIntervalMs, timeoutMS, functionName } = params;
   let offset = params.offset;
-  const checkpointer = params.checkpoint ? new StreamReadCheckpointer(sysdb, serializer, key, functionName) : undefined;
+  const checkpointer = params.checkpoint
+    ? new StreamReadCheckpointer(
+        params.checkpointTo?.sysdb ?? sysdb,
+        params.checkpointTo?.serializer ?? serializer,
+        key,
+        functionName,
+      )
+    : undefined;
   // Bound per call, never across a yield, which would leak into the consumer's context.
   const targetKey = [[workflowID, params.shardKey]] as const;
   const payload = bindShardKeys(targetKey, () => sysdb.waiter(workflowID, key));
