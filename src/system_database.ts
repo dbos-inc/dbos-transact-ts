@@ -14,7 +14,13 @@ import {
   DBOSQueryTimeoutError,
   DBOSStepNondeterminismError,
 } from './error';
-import { GetWorkflowsInput, isWorkflowActive, StatusString, WorkflowIDReusePolicy } from './workflow';
+import {
+  GetWorkflowsInput,
+  isWorkflowActive,
+  StatusString,
+  validateWorkflowAttributesUpdate,
+  WorkflowIDReusePolicy,
+} from './workflow';
 import {
   notifications,
   operation_outputs,
@@ -2902,6 +2908,28 @@ export class SystemDatabase {
          AND status = $2`,
       params,
     );
+  }
+
+  @dbRetry()
+  async updateWorkflowAttributes(
+    workflowID: string,
+    attributes: Record<string, unknown> | null,
+    merge: boolean = false,
+  ): Promise<void> {
+    validateWorkflowAttributesUpdate(attributes, merge);
+    const params: unknown[] = [attributes === null ? null : JSON.stringify(attributes)];
+    const value = merge
+      ? `CASE WHEN jsonb_typeof(attributes) = 'object' THEN attributes ELSE '{}'::jsonb END || $1::jsonb`
+      : `$1::jsonb`;
+    const result = await this.pool.query(
+      `UPDATE "${this.schemaName}".workflow_status
+       SET attributes = ${value}, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
+       WHERE ${this.wf(undefined, workflowID, params)}`,
+      params,
+    );
+    if (result.rowCount === 0) {
+      throw new DBOSNonExistentWorkflowError(`Workflow ${workflowID} does not exist`);
+    }
   }
 
   /**
