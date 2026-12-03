@@ -826,8 +826,12 @@ export class DBOSClient {
       shardKey?: string;
     },
   ): Promise<string> {
-    return await bindShardKeys([[workflowID, options?.shardKey]], () =>
-      forkWorkflow(this.systemDatabase, workflowID, startStep, options),
+    // Taken before the step, so a replay consumes an ID assigned by withNextWorkflowID as the first run did.
+    const newWorkflowID = getNextWFID(options?.newWorkflowID);
+    return await clientStep('DBOSClient.forkWorkflow', () =>
+      bindShardKeys([[workflowID, options?.shardKey]], () =>
+        forkWorkflow(this.systemDatabase, workflowID, startStep, { ...options, newWorkflowID }),
+      ),
     );
   }
 

@@ -155,6 +155,7 @@ describe('client-steps', () => {
     resumeWorkflow: { steps: ['DBOSClient.resumeWorkflow'], call: (t) => client.resumeWorkflow(t.workflowID) },
     resumeWorkflows: { steps: ['DBOSClient.resumeWorkflows'], call: (t) => client.resumeWorkflows([t.workflowID]) },
     rewindWorkflow: { steps: ['DBOSClient.rewindWorkflow'], call: (t) => client.rewindWorkflow(t.workflowID) },
+    forkWorkflow: { steps: ['DBOSClient.forkWorkflow'], call: (t) => client.forkWorkflow(t.workflowID, 1) },
     importArchivedWorkflow: {
       steps: ['DBOSClient.importArchivedWorkflow'],
       call: (t) => client.importArchivedWorkflow(t.workflowID, 0),
@@ -389,6 +390,32 @@ describe('client-steps', () => {
     await expect(insertEnqueueStatus(sysdb, status, options, randomUUID())).rejects.toBeInstanceOf(
       DBOSWorkflowIDInUseError,
     );
+  });
+
+  test('forkWorkflow from a workflow takes the assigned ID before its step', async () => {
+    const t = await newTargets();
+    const forkID = randomUUID();
+    call = (targets) =>
+      DBOS.withNextWorkflowID(forkID, async () => {
+        const forked = await client.forkWorkflow(targets.workflowID, 1);
+        // The assigned ID went to the fork, so this child takes a derived ID.
+        const child = await DBOS.startWorkflow(targetWorkflow)();
+        return [forked, child.workflowID];
+      });
+    const handle = await DBOS.startWorkflow(returningWorkflow)(t);
+    expect(await handle.getResult()).toEqual([forkID, `${handle.workflowID}-1`]);
+    const steps = await stepsOf(handle.workflowID);
+    expect(steps[0].name).toBe('DBOSClient.forkWorkflow');
+    expect(steps[0].output).toBe(forkID);
+    expect(await DBOS.retrieveWorkflow(forkID).getResult()).toBe('done');
+
+    // A replay returns the recorded fork, and still consumes the assigned ID.
+    expect(await replay(handle.workflowID)).toEqual([forkID, `${handle.workflowID}-1`]);
+    expect((await client.listWorkflows({ forkedFrom: t.workflowID })).map((w) => w.workflowID)).toEqual([forkID]);
+
+    // Replay the fork and start the child live, as recovery from a crash between them would.
+    const live = await DBOS.forkWorkflow<unknown>(handle.workflowID, 1);
+    expect(await live.getResult()).toEqual([forkID, `${live.workflowID}-1`]);
   });
 
   test('registerQueue from a workflow is rebuilt from its step on replay', async () => {
