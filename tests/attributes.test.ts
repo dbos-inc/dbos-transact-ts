@@ -1,7 +1,15 @@
 import { randomUUID } from 'crypto';
 import { DBOS, DBOSClient, Debouncer } from '../src';
 import { DBOSConfig } from '../src/dbos-executor';
-import { generateDBOSTestConfig, setUpDBOSTestSysDb, Event, testUnlessSharded } from './helpers';
+import { DBOSError, DBOSNonExistentWorkflowError } from '../src/error';
+import {
+  generateDBOSTestConfig,
+  setUpDBOSTestSysDb,
+  Event,
+  testUnlessSharded,
+  setWfAndChildrenToPending,
+  recoverWorkflow,
+} from './helpers';
 
 // Custom workflow attributes: a JSON-serializable Record attached to a workflow at creation
 // via `StartWorkflowParams.workflowAttributes`, stored as GIN-indexed JSONB and searchable
@@ -213,6 +221,296 @@ describe('workflow-attributes', () => {
 
     sync.block.set();
     await handle.getResult();
+  });
+
+  const attributesOf = async (workflowID: string) => (await DBOS.getWorkflowStatus(workflowID))?.attributes;
+
+  const markerStep = DBOS.registerStep(async (label: string) => Promise.resolve(label), { name: 'attrMarker' });
+
+  // Updates a target workflow's attributes between two real steps.
+  const managementWorkflow = DBOS.registerWorkflow(
+    async (targetID: string) => {
+      await markerStep('before');
+      await DBOS.updateWorkflowAttributes(targetID, { phase: 'managed' });
+      await DBOS.updateWorkflowAttributes(targetID, { owner: 'mgmt' }, { merge: true });
+      await markerStep('after');
+    },
+    { name: 'attrManagement' },
+  );
+
+  const selfUpdatingWorkflow = DBOS.registerWorkflow(
+    async () => {
+      await DBOS.updateWorkflowAttributes(DBOS.workflowID!, { phase: 'running' });
+      await DBOS.updateWorkflowAttributes(DBOS.workflowID!, { progress: 50 }, { merge: true });
+    },
+    { name: 'attrSelfUpdating' },
+  );
+
+  // Returns the error code and message updating `targetID` threw; a replayed error keeps those, not its class.
+  const updateMissingWorkflow = DBOS.registerWorkflow(
+    async (targetID: string) => {
+      try {
+        await DBOS.updateWorkflowAttributes(targetID, { phase: 'managed' });
+        return 'updated';
+      } catch (e) {
+        return `${(e as DBOSError).dbosErrorCode}: ${(e as Error).message}`;
+      }
+    },
+    { name: 'attrUpdateMissing' },
+  );
+
+  test('updates attributes after creation', async () => {
+    const wfid = randomUUID();
+    await (
+      await DBOS.startWorkflow(noopWorkflow, { workflowID: wfid, workflowAttributes: { customer: 'acme', tier: 1 } })()
+    ).getResult();
+    expect(await attributesOf(wfid)).toEqual({ customer: 'acme', tier: 1 });
+
+    // Replace overwrites the whole map, and moves updated_at.
+    const updatedBefore = (await DBOS.getWorkflowStatus(wfid))!.updatedAt!;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await DBOS.updateWorkflowAttributes(wfid, { tier: 2 });
+    expect(await attributesOf(wfid)).toEqual({ tier: 2 });
+    expect((await DBOS.getWorkflowStatus(wfid))!.updatedAt!).toBeGreaterThan(updatedBefore);
+
+    // Merge keeps the other keys, overwrites matching ones, is shallow, stores null as null, and moves updated_at.
+    await DBOS.updateWorkflowAttributes(wfid, { customer: 'acme' });
+    const updatedBeforeMerge = (await DBOS.getWorkflowStatus(wfid))!.updatedAt!;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await DBOS.updateWorkflowAttributes(wfid, { tier: 3, nested: { old: 1 }, nullable: null }, { merge: true });
+    expect((await DBOS.getWorkflowStatus(wfid))!.updatedAt!).toBeGreaterThan(updatedBeforeMerge);
+    await DBOS.updateWorkflowAttributes(wfid, { nested: { new: 2 }, 'a.b': 1 }, { merge: true });
+    let expected: Record<string, unknown> = { customer: 'acme', tier: 3, nested: { new: 2 }, nullable: null, 'a.b': 1 };
+    expect(await attributesOf(wfid)).toEqual(expected);
+
+    // Keys that need escaping in JSON paths, and values of every JSON type
+    const special = {
+      'a[0]': 1,
+      $: 2,
+      'a b': 3,
+      "a'b": 4,
+      'a\\b': 5,
+      é: 6,
+      日本: 7,
+      '': 8,
+      list: [1, 'two', null],
+      float: 1.5,
+      bool: false,
+      text: 'it\'s "quoted"',
+    };
+    await DBOS.updateWorkflowAttributes(wfid, special, { merge: true });
+    await DBOS.updateWorkflowAttributes(wfid, { é: 'again', 'a[0]': null }, { merge: true });
+    expected = { ...expected, ...special, é: 'again', 'a[0]': null };
+    expect(await attributesOf(wfid)).toEqual(expected);
+
+    // Merging an empty map changes nothing.
+    await DBOS.updateWorkflowAttributes(wfid, {}, { merge: true });
+    expect(await attributesOf(wfid)).toEqual(expected);
+
+    // A workflow created without attributes can get them, and a merge into none gives just the new keys.
+    const noAttrs = randomUUID();
+    await (await DBOS.startWorkflow(noopWorkflow, { workflowID: noAttrs })()).getResult();
+    expect(await attributesOf(noAttrs)).toBeUndefined();
+    await DBOS.updateWorkflowAttributes(noAttrs, { added: 'later' });
+    expect(await attributesOf(noAttrs)).toEqual({ added: 'later' });
+    await DBOS.updateWorkflowAttributes(noAttrs, null);
+    await DBOS.updateWorkflowAttributes(noAttrs, { merged: true }, { merge: true });
+    expect(await attributesOf(noAttrs)).toEqual({ merged: true });
+
+    // null clears the attributes.
+    await DBOS.updateWorkflowAttributes(wfid, null);
+    expect(await attributesOf(wfid)).toBeUndefined();
+  });
+
+  test('rejects invalid attribute updates', async () => {
+    const wfid = randomUUID();
+    await (await DBOS.startWorkflow(noopWorkflow, { workflowID: wfid, workflowAttributes: { keep: 1 } })()).getResult();
+
+    await expect(
+      DBOS.updateWorkflowAttributes(wfid, ['not', 'a', 'map'] as unknown as Record<string, unknown>),
+    ).rejects.toThrow(/must be a key-value object/);
+    await expect(DBOS.updateWorkflowAttributes(wfid, { count: 1n })).rejects.toThrow(/must be JSON-serializable/);
+    await expect(DBOS.updateWorkflowAttributes(wfid, { count: 1n }, { merge: true })).rejects.toThrow(
+      /must be JSON-serializable/,
+    );
+    await expect(DBOS.updateWorkflowAttributes(wfid, null, { merge: true })).rejects.toThrow(
+      /Cannot merge null into workflow attributes/,
+    );
+    const missing = undefined as unknown as Record<string, unknown>;
+    await expect(DBOS.updateWorkflowAttributes(wfid, missing)).rejects.toThrow(/got undefined/);
+    await expect(DBOS.updateWorkflowAttributes(wfid, missing, { merge: true })).rejects.toThrow(/got undefined/);
+    expect(await attributesOf(wfid)).toEqual({ keep: 1 });
+  });
+
+  test('updating the attributes of a missing workflow throws', async () => {
+    const missing = randomUUID();
+    await expect(DBOS.updateWorkflowAttributes(missing, { a: 1 })).rejects.toBeInstanceOf(DBOSNonExistentWorkflowError);
+    await expect(DBOS.updateWorkflowAttributes(missing, null)).rejects.toBeInstanceOf(DBOSNonExistentWorkflowError);
+    await expect(DBOS.updateWorkflowAttributes(missing, { a: 1 }, { merge: true })).rejects.toBeInstanceOf(
+      DBOSNonExistentWorkflowError,
+    );
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      await expect(client.updateWorkflowAttributes(missing, { a: 1 })).rejects.toBeInstanceOf(
+        DBOSNonExistentWorkflowError,
+      );
+      await expect(client.updateWorkflowAttributes(missing, null)).rejects.toBeInstanceOf(DBOSNonExistentWorkflowError);
+      await expect(client.updateWorkflowAttributes(missing, { a: 1 }, { merge: true })).rejects.toBeInstanceOf(
+        DBOSNonExistentWorkflowError,
+      );
+    } finally {
+      await client.destroy();
+    }
+    expect(await DBOS.getWorkflowStatus(missing)).toBeNull();
+
+    // A workflow that exists matches its row, with no attributes or with unchanged ones.
+    const handle = await DBOS.startWorkflow(noopWorkflow)();
+    await handle.getResult();
+    await DBOS.updateWorkflowAttributes(handle.workflowID, null);
+    await DBOS.updateWorkflowAttributes(handle.workflowID, null);
+    await DBOS.updateWorkflowAttributes(handle.workflowID, {}, { merge: true });
+    await DBOS.updateWorkflowAttributes(handle.workflowID, { a: 1 }, { merge: true });
+    await DBOS.updateWorkflowAttributes(handle.workflowID, { a: 1 });
+    expect(await attributesOf(handle.workflowID)).toEqual({ a: 1 });
+  });
+
+  test('inside a workflow, the missing-workflow error is the step outcome a replay throws', async () => {
+    const targetID = randomUUID();
+    const wfid = randomUUID();
+    const thrown = `${new DBOSNonExistentWorkflowError('').dbosErrorCode}: Workflow ${targetID} does not exist`;
+    await expect(
+      (await DBOS.startWorkflow(updateMissingWorkflow, { workflowID: wfid })(targetID)).getResult(),
+    ).resolves.toBe(thrown);
+    const steps = (await DBOS.listWorkflowSteps(wfid))!;
+    expect(steps.map((s) => s.name)).toEqual(['DBOS.updateWorkflowAttributes']);
+    expect(steps[0].error?.message).toBe(`Workflow ${targetID} does not exist`);
+
+    // The target now exists, but the replay throws the recorded error rather than updating it.
+    await (await DBOS.startWorkflow(noopWorkflow, { workflowID: targetID })()).getResult();
+    await setWfAndChildrenToPending(wfid);
+    await expect((await recoverWorkflow(wfid)).getResult()).resolves.toBe(thrown);
+    expect(await attributesOf(targetID)).toBeUndefined();
+    expect((await DBOS.listWorkflowSteps(wfid))!.map((s) => s.name)).toEqual(['DBOS.updateWorkflowAttributes']);
+  });
+
+  test('merges many keys', async () => {
+    const handle = await DBOS.startWorkflow(noopWorkflow, { workflowAttributes: { k0: 'old', keep: true } })();
+    await handle.getResult();
+    const many = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`k${i}`, i]));
+    await DBOS.updateWorkflowAttributes(handle.workflowID, many, { merge: true });
+    expect(await attributesOf(handle.workflowID)).toEqual({ ...many, keep: true });
+  });
+
+  test('concurrent merges keep every key', async () => {
+    const handle = await DBOS.startWorkflow(noopWorkflow)();
+    await handle.getResult();
+    const n = 8;
+    await Promise.all(
+      Array.from({ length: n }, (_, i) =>
+        DBOS.updateWorkflowAttributes(handle.workflowID, { [String(i)]: i, last: i }, { merge: true }),
+      ),
+    );
+    const attributes = { ...(await attributesOf(handle.workflowID)) };
+    expect(attributes.last).toBeGreaterThanOrEqual(0);
+    expect(attributes.last).toBeLessThan(n);
+    delete attributes.last;
+    expect(attributes).toEqual(Object.fromEntries(Array.from({ length: n }, (_, i) => [String(i), i])));
+  });
+
+  test('merges after a rewind', async () => {
+    const handle = await DBOS.startWorkflow(noopWorkflow, { workflowAttributes: { source: 'original' } })();
+    await handle.getResult();
+    for (const attempt of [1, 2]) {
+      await (await DBOS.rewindWorkflow(handle.workflowID)).getResult();
+      await DBOS.updateWorkflowAttributes(handle.workflowID, { [`rewind_${attempt}`]: true }, { merge: true });
+    }
+    expect(await attributesOf(handle.workflowID)).toEqual({ source: 'original', rewind_1: true, rewind_2: true });
+  });
+
+  test('a workflow updates its own attributes, each update a step', async () => {
+    const wfid = randomUUID();
+    await (
+      await DBOS.startWorkflow(selfUpdatingWorkflow, { workflowID: wfid, workflowAttributes: { phase: 'start' } })()
+    ).getResult();
+    expect(await attributesOf(wfid)).toEqual({ phase: 'running', progress: 50 });
+    const steps = await DBOS.listWorkflowSteps(wfid);
+    expect(steps!.map((s) => s.name)).toEqual(['DBOS.updateWorkflowAttributes', 'DBOS.updateWorkflowAttributes']);
+  });
+
+  test('inside a workflow, a replay does not re-apply the update', async () => {
+    const targetID = randomUUID();
+    await (
+      await DBOS.startWorkflow(echoWorkflow, { workflowID: targetID, workflowAttributes: { phase: 'start' } })(5)
+    ).getResult();
+
+    const mgmtID = randomUUID();
+    await (await DBOS.startWorkflow(managementWorkflow, { workflowID: mgmtID })(targetID)).getResult();
+    expect(await attributesOf(targetID)).toEqual({ phase: 'managed', owner: 'mgmt' });
+    const names = (await DBOS.listWorkflowSteps(mgmtID))!.map((s) => s.name);
+    expect(names).toEqual([
+      'attrMarker',
+      'DBOS.updateWorkflowAttributes',
+      'DBOS.updateWorkflowAttributes',
+      'attrMarker',
+    ]);
+
+    // Replay the workflow: its recorded updates return without running again.
+    await DBOS.updateWorkflowAttributes(targetID, { phase: 'external' });
+    await setWfAndChildrenToPending(mgmtID);
+    await (await recoverWorkflow(mgmtID)).getResult();
+    expect(await attributesOf(targetID)).toEqual({ phase: 'external' });
+    expect((await DBOS.listWorkflowSteps(mgmtID))!.map((s) => s.name)).toEqual(names);
+  });
+
+  // An unsharded system database refuses a shard key, which shows the key reaches it.
+  testUnlessSharded('passes the shard key to the system database', async () => {
+    const handle = await DBOS.startWorkflow(noopWorkflow)();
+    await handle.getResult();
+    await expect(DBOS.updateWorkflowAttributes(handle.workflowID, { a: 1 }, { shardKey: 'some-key' })).rejects.toThrow(
+      /not sharded/,
+    );
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      await expect(
+        client.updateWorkflowAttributes(handle.workflowID, { a: 1 }, { shardKey: 'some-key' }),
+      ).rejects.toThrow(/not sharded/);
+    } finally {
+      await client.destroy();
+    }
+    expect(await attributesOf(handle.workflowID)).toBeUndefined();
+  });
+
+  test('client updates attributes', async () => {
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      const handle = await client.enqueue(
+        { queueName: 'unconsumed_queue', workflowName: 'clientWorkflow', attributes: { source: 'client' } },
+        1,
+      );
+      expect((await handle.getStatus())?.attributes).toEqual({ source: 'client' });
+
+      await client.updateWorkflowAttributes(handle.workflowID, { source: 'updated' });
+      expect((await handle.getStatus())?.attributes).toEqual({ source: 'updated' });
+
+      await client.updateWorkflowAttributes(handle.workflowID, { count: 1 }, { merge: true });
+      expect((await handle.getStatus())?.attributes).toEqual({ source: 'updated', count: 1 });
+
+      await expect(client.updateWorkflowAttributes(handle.workflowID, null, { merge: true })).rejects.toThrow(
+        /Cannot merge null into workflow attributes/,
+      );
+      await expect(
+        client.updateWorkflowAttributes(handle.workflowID, 5 as unknown as Record<string, unknown>),
+      ).rejects.toThrow(/must be a key-value object/);
+      await expect(
+        client.updateWorkflowAttributes(handle.workflowID, undefined as unknown as Record<string, unknown>),
+      ).rejects.toThrow(/got undefined/);
+      expect((await handle.getStatus())?.attributes).toEqual({ source: 'updated', count: 1 });
+
+      await client.updateWorkflowAttributes(handle.workflowID, null);
+      expect((await handle.getStatus())?.attributes).toBeUndefined();
+    } finally {
+      await client.destroy();
+    }
   });
 
   // Debouncing is not supported on a sharded system database.

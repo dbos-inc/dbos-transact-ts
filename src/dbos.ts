@@ -32,6 +32,7 @@ import {
   WorkflowSerializationFormat,
   WorkflowStatus,
   validateWorkflowAttributes,
+  validateWorkflowAttributesUpdate,
 } from './workflow';
 import { DLogger, GlobalLogger } from './telemetry/logs';
 import {
@@ -377,6 +378,14 @@ export interface SetWorkflowDelayOptions extends ShardKeyOptions {
   delaySeconds?: number;
   /** Absolute deadline as a UNIX epoch timestamp in milliseconds; the workflow will remain DELAYED until this time */
   delayUntilEpochMS?: number;
+}
+
+/**
+ * Options for `DBOS.updateWorkflowAttributes`
+ */
+export interface UpdateWorkflowAttributesOptions extends ShardKeyOptions {
+  /** If true, merge the given top-level keys into the existing attributes instead of replacing them (default: false) */
+  merge?: boolean;
 }
 
 /**
@@ -1432,6 +1441,31 @@ export class DBOS {
       runInternalStep(async () => {
         return DBOSExecutor.globalInstance!.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS);
       }, 'DBOS.setWorkflowDelay'),
+    );
+  }
+
+  /**
+   * Replace the custom attributes of a workflow; `null` clears them.
+   * With `merge`, set only the given top-level keys, atomically, and keep the others;
+   *   a key set to `null` stores `null`.
+   * Within a workflow, the update is recorded as a step, so it runs once.
+   * Throws `DBOSNonExistentWorkflowError` if no workflow has this ID.
+   * @param workflowID - ID of the workflow
+   * @param attributes - The new attributes: a JSON-serializable key-value object, or `null`
+   * @param options - {@link UpdateWorkflowAttributesOptions}
+   */
+  static async updateWorkflowAttributes(
+    workflowID: string,
+    attributes: Record<string, unknown> | null,
+    options?: UpdateWorkflowAttributesOptions,
+  ): Promise<void> {
+    ensureDBOSIsLaunched('updateWorkflowAttributes');
+    const merge = options?.merge ?? false;
+    validateWorkflowAttributesUpdate(attributes, merge);
+    return bindShardKeys([[workflowID, options?.shardKey]], () =>
+      runInternalStep(async () => {
+        return DBOSExecutor.globalInstance!.systemDatabase.updateWorkflowAttributes(workflowID, attributes, merge);
+      }, 'DBOS.updateWorkflowAttributes'),
     );
   }
 

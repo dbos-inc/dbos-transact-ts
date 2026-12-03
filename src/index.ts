@@ -9,6 +9,7 @@ export {
   WorkflowHandleGetResultOptions,
   WaitAllOptions,
   SetWorkflowDelayOptions,
+  UpdateWorkflowAttributesOptions,
   ReadStreamOptions,
   ReadStreamOffsetOptions,
   ShardKeyOptions,

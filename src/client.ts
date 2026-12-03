@@ -29,6 +29,7 @@ import {
   type WaitFirstOptions,
   type WaitAllOptions,
   type SetWorkflowDelayOptions,
+  type UpdateWorkflowAttributesOptions,
   type CancelWorkflowsOptions,
   type ReadStreamOptions,
   type ShardKeyOptions,
@@ -712,6 +713,16 @@ export class DBOSClient {
     const shardKey = typeof options === 'object' ? options.shardKey : undefined;
     return await bindShardKeys([[workflowID, shardKey]], () =>
       this.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS),
+    );
+  }
+
+  async updateWorkflowAttributes(
+    workflowID: string,
+    attributes: Record<string, unknown> | null,
+    options?: UpdateWorkflowAttributesOptions,
+  ): Promise<void> {
+    return await bindShardKeys([[workflowID, options?.shardKey]], () =>
+      this.systemDatabase.updateWorkflowAttributes(workflowID, attributes, options?.merge ?? false),
     );
   }
 
