@@ -4,7 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { WorkflowStatusInternal } from './system_database';
+import type { DuplicationPolicy, SystemDatabase, WorkflowStatusInternal } from './system_database';
 import {
   StatusString,
   validateWorkflowAttributes,
@@ -12,7 +12,12 @@ import {
   type WorkflowSerializationFormat,
 } from './workflow';
 import { type DBOSSerializer, serializeArgs } from './serialization';
-import { DBOSError, DBOSInvalidQueuePriorityError } from './error';
+import {
+  DBOSError,
+  DBOSInvalidQueuePriorityError,
+  DBOSInvalidWorkflowTransitionError,
+  DBOSQueueDuplicatedError,
+} from './error';
 import { DBOS_QUEUE_MIN_PRIORITY, DBOS_QUEUE_MAX_PRIORITY } from './dbos-executor';
 import { validateShardKey } from './shard_keys';
 
@@ -130,4 +135,27 @@ export async function buildEnqueueStatus(
     applicationName: options.applicationName,
     shardKey: options.shardKey,
   };
+}
+
+export async function insertEnqueueStatus(
+  sysdb: SystemDatabase,
+  status: WorkflowStatusInternal,
+  options: { workflowIDReusePolicy?: WorkflowIDReusePolicy; duplicationPolicy?: DuplicationPolicy },
+  creatorXid: string,
+): Promise<string> {
+  const returnExisting = options.duplicationPolicy === 'return-existing';
+  if (returnExisting && !status.deduplicationID) {
+    throw new DBOSInvalidWorkflowTransitionError("`duplicationPolicy: 'return-existing'` requires `deduplicationID`");
+  }
+  while (true) {
+    try {
+      await sysdb.initWorkflowStatus(status, creatorXid, undefined, options.workflowIDReusePolicy);
+      return status.workflowUUID;
+    } catch (e) {
+      if (!returnExisting || !(e instanceof DBOSQueueDuplicatedError)) throw e;
+      const existingID = await sysdb.getDeduplicatedWorkflow(status.queueName!, status.deduplicationID!);
+      if (existingID) return existingID;
+      // The holder released the deduplication ID between the insert and the lookup: try to claim it.
+    }
+  }
 }

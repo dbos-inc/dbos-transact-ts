@@ -122,6 +122,14 @@ describe('client-steps', () => {
   }
 
   const cases: Record<string, StepCase> = {
+    enqueue: {
+      steps: ['DBOSClient.enqueue'],
+      call: (t) => client.enqueue({ queueName: t.queue, workflowName: 'csTarget' }),
+    },
+    enqueuePortable: {
+      steps: ['DBOSClient.enqueuePortable'],
+      call: (t) => client.enqueuePortable({ queueName: t.queue, workflowName: 'csTarget' }, []),
+    },
     getResult: { steps: ['DBOSClient.getResult'], call: (t) => client.retrieveWorkflow(t.workflowID).getResult() },
     getStatus: { steps: ['DBOSClient.getStatus'], call: (t) => client.retrieveWorkflow(t.workflowID).getStatus() },
     waitFirst: {
@@ -229,6 +237,16 @@ describe('client-steps', () => {
     expect(steps.map((s) => s.functionID)).toEqual(c.steps.map((_, i) => i));
     expect(steps.map((s) => s.error?.message ?? null)).toEqual(c.steps.map(() => (c.error ? thrown : null)));
 
+    if (name === 'enqueue') {
+      // The enqueued workflow is a child of the calling workflow, with a child's ID, and the step names it.
+      const childID = `${handle.workflowID}-0`;
+      expect((await client.listWorkflows({ parentWorkflowID: handle.workflowID })).map((w) => w.workflowID)).toEqual([
+        childID,
+      ]);
+      expect(steps[0].childWorkflowID).toBe(childID);
+      expect(steps[0].output).toBeNull();
+    }
+  });
 
   test('a replay returns the recorded result and makes no call; a call from a step is no step of its own', async () => {
     const t = await newTargets();
@@ -285,6 +303,92 @@ describe('client-steps', () => {
     expect(resume).toHaveBeenCalledTimes(1);
     expect(await replay(handle.workflowID)).toBe(t.workflowID);
     expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  test('enqueue from a workflow records its child, and a replay does not enqueue again', async () => {
+    const t = await newTargets();
+    const inserts = jest.spyOn(clientSysdb(), 'initWorkflowStatus');
+    call = async (targets) => {
+      const child = await client.enqueue({ queueName: targets.queue, workflowName: 'csTarget' });
+      await aStep();
+      return child.workflowID;
+    };
+    const handle = await DBOS.startWorkflow(returningWorkflow)(t);
+    const childID = `${handle.workflowID}-0`;
+    expect(await handle.getResult()).toBe(childID);
+    expect(inserts).toHaveBeenCalledTimes(1);
+    expect((await stepsOf(handle.workflowID)).map((s) => [s.name, s.childWorkflowID])).toEqual([
+      ['DBOSClient.enqueue', childID],
+      ['csStep', null],
+    ]);
+    expect((await client.getWorkflow(childID))?.parentWorkflowID).toBe(handle.workflowID);
+
+    expect(await replay(handle.workflowID)).toBe(childID);
+    expect(inserts).toHaveBeenCalledTimes(1);
+
+    // An enqueue that fails is recorded as the step's error, and names no child.
+    inserts.mockRejectedValue(new Error('enqueue failed'));
+    const failed = await DBOS.startWorkflow(returningWorkflow)(t);
+    await expect(failed.getResult()).rejects.toThrow('enqueue failed');
+    expect((await stepsOf(failed.workflowID)).map((s) => [s.name, s.childWorkflowID, s.error?.message])).toEqual([
+      ['DBOSClient.enqueue', null, 'enqueue failed'],
+    ]);
+  });
+
+  test('the enqueue step recognizes its own child when it runs again', async () => {
+    const t = await newTargets();
+    const childID = `rerun-${randomUUID()}`;
+    const options = {
+      queueName: t.queue,
+      workflowName: 'csTarget',
+      workflowID: childID,
+      workflowIDReusePolicy: 'reject' as const,
+    };
+    call = () => client.enqueue(options);
+    const handle = await DBOS.startWorkflow(callingWorkflow)(t);
+    expect(await handle.getResult()).toBeNull();
+
+    const db = new Client({ connectionString: config.systemDatabaseUrl });
+    await db.connect();
+    try {
+      // The child's creator_xid names the parent's step: application, parent key, parent ID, step ID.
+      const appName = DBOSExecutor.globalInstance!.systemDatabase.appName ?? '';
+      const parentKey = (await DBOS.getWorkflowStatus(handle.workflowID))?.shardKey ?? '';
+      const row = await db.query<{ creator_xid: string }>(
+        'SELECT creator_xid FROM dbos.workflow_status WHERE workflow_uuid = $1',
+        [childID],
+      );
+      expect(row.rows.map((r) => r.creator_xid)).toEqual([`${appName}:${parentKey}:${handle.workflowID}:0`]);
+
+      // The step inserted its child, then crashed before it was recorded: running it again is no reuse.
+      await db.query('DELETE FROM dbos.operation_outputs WHERE workflow_uuid = $1', [handle.workflowID]);
+    } finally {
+      await db.end();
+    }
+    expect(await replay(handle.workflowID)).toBeNull();
+    expect((await stepsOf(handle.workflowID)).map((s) => [s.name, s.childWorkflowID])).toEqual([
+      ['DBOSClient.enqueue', childID],
+    ]);
+
+    // A caller outside a workflow did not create the row.
+    await expect(client.enqueue(options)).rejects.toBeInstanceOf(DBOSWorkflowIDInUseError);
+  });
+
+  test('an enqueue retried after its insert committed recognizes its own row', async () => {
+    const t = await newTargets();
+    const sysdb = clientSysdb();
+    const workflowID = randomUUID();
+    const options = { workflowIDReusePolicy: 'reject' as const };
+    const status = await buildEnqueueStatus({ queueName: t.queue, workflowName: 'csTarget', workflowID }, DBOSJSON, []);
+    const creatorXid = randomUUID();
+    // The first insert commits, but its acknowledgement is lost, so the caller retries the same enqueue.
+    expect(await insertEnqueueStatus(sysdb, status, options, creatorXid)).toBe(workflowID);
+    expect(await insertEnqueueStatus(sysdb, status, options, creatorXid)).toBe(workflowID);
+    expect((await client.listWorkflows({ workflowIDs: [workflowID] })).length).toBe(1);
+    // Another enqueue of the same ID is a reuse.
+    await expect(insertEnqueueStatus(sysdb, status, options, randomUUID())).rejects.toBeInstanceOf(
+      DBOSWorkflowIDInUseError,
+    );
   });
 
   test('registerQueue from a workflow is rebuilt from its step on replay', async () => {

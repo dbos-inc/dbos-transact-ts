@@ -22,7 +22,7 @@ import {
   WorkflowSerializationFormat,
   type WorkflowStatus,
 } from './workflow';
-import { buildEnqueueStatus, type EnqueueWorkflowOptions } from './enqueue_options';
+import { buildEnqueueStatus, insertEnqueueStatus, type EnqueueWorkflowOptions } from './enqueue_options';
 import {
   DBOS,
   runInternalStep,
@@ -45,7 +45,7 @@ import {
   ReadStreamOffsetOptions,
 } from './dbos';
 import { readStreamCore, readStreamOffsetCore } from './streams';
-import { DBOSJSON, DBOSSerializer, deserializeValue, serializeValue } from './serialization';
+import { DBOSJSON, DBOSSerializer, deserializeResError, deserializeValue, serializeValue } from './serialization';
 import {
   forkWorkflow,
   getWorkflow,
@@ -60,10 +60,10 @@ import {
   DBOSAwaitedWorkflowCancelledError,
   DBOSAwaitedWorkflowExceededMaxRecoveryAttempts,
   DBOSError,
-  DBOSInvalidWorkflowTransitionError,
-  DBOSQueueDuplicatedError,
+  DBOSUnexpectedStepError,
   DBOSExternalStoreNotConfiguredError,
 } from './error';
+import { childWorkflowID, functionIDGetIncrement, getCurrentContextStore, getNextWFID } from './context';
 import * as enterprise from './enterprise';
 import { checkExternalStores, type ExternalObjectRef, type ExternalStore } from './external_storage';
 import { ARCHIVE_SHARDED_REFUSED, importArchivedWorkflow, type WorkflowArchive } from './workflow_archive';
@@ -336,22 +336,61 @@ export class DBOSClient {
     options: ClientEnqueueOptions,
     ...args: Parameters<T>
   ): Promise<WorkflowHandle<Awaited<ReturnType<T>>>> {
-    const internalStatus = await this.#buildEnqueueStatus(options, args);
-
-    let finalID: string;
-    if (options.duplicationPolicy === 'return-existing') {
-      finalID = await this.#initSingletonWorkflow(internalStatus, options);
-    } else {
-      await this.systemDatabase.initWorkflowStatus(
-        internalStatus,
-        randomUUID(),
-        undefined,
-        options.workflowIDReusePolicy,
-      );
-      finalID = internalStatus.workflowUUID;
-    }
-
+    const finalID = await this.#enqueueStep('DBOSClient.enqueue', options, (resolved) =>
+      this.#buildEnqueueStatus(resolved, args),
+    );
     return new ClientHandle<Awaited<ReturnType<T>>>(this.systemDatabase, finalID, options.shardKey);
+  }
+
+  async #enqueueStep(
+    stepName: string,
+    options: ClientEnqueueOptions,
+    build: (resolved: ClientEnqueueOptions) => Promise<WorkflowStatusInternal>,
+  ): Promise<string> {
+    const pctx = getCurrentContextStore();
+    if (pctx === undefined || !DBOS.isInWorkflow()) {
+      // Drawn once, so a retried insert recognizes a row it already committed.
+      return await insertEnqueueStatus(this.systemDatabase, await build(options), options, randomUUID());
+    }
+    const exec = DBOSExecutor.globalInstance!;
+    const parentID = pctx.workflowId!;
+    const parentKey = pctx.shardKey;
+    const functionID = functionIDGetIncrement();
+    const recorded = await exec.systemDatabase.getOperationResultAndThrowIfCancelled(parentID, functionID);
+    if (recorded) {
+      if (recorded.functionName !== stepName) {
+        throw new DBOSUnexpectedStepError(parentID, functionID, stepName, recorded.functionName ?? '?');
+      }
+      if (recorded.error) {
+        throw await deserializeResError(recorded.error, recorded.serialization ?? null, exec.serializer);
+      }
+      return recorded.childWorkflowID!;
+    }
+    const resolved: ClientEnqueueOptions =
+      options.workflowID === undefined
+        ? { ...options, workflowID: childWorkflowID(parentID, functionID, parentKey, options.shardKey) }
+        : options;
+    const startedAt = Date.now();
+    let workflowID: string;
+    try {
+      const status = await build(resolved);
+      status.parentWorkflowID = parentID;
+      // Named after the parent's step, so the step recognizes its own row when it runs again.
+      const creatorXid = `${exec.systemDatabase.appName ?? ''}:${parentKey ?? ''}:${parentID}:${functionID}`;
+      workflowID = await bindShardKeys([[parentID, parentKey]], () =>
+        insertEnqueueStatus(this.systemDatabase, status, resolved, creatorXid),
+      );
+    } catch (e) {
+      await exec.systemDatabase.recordOperationError(parentID, functionID, stepName, startedAt, e);
+      throw e;
+    }
+    await bindShardKeys([[workflowID, options.shardKey]], () =>
+      exec.systemDatabase.recordOperationResult(parentID, functionID, stepName, true, startedAt, Date.now(), {
+        childWorkflowID: workflowID,
+        ownerKey: parentKey,
+      }),
+    );
+    return workflowID;
   }
 
   async #buildEnqueueStatus(
@@ -404,36 +443,6 @@ export class DBOSClient {
   }
 
   /**
-   * Insert the workflow status row under the `'return-existing'` duplication policy: a retry
-   * loop that catches `DBOSQueueDuplicatedError`, looks up the active workflow holding the
-   * dedup slot, and returns its UUID. Falls back to retry if the slot was cleared between
-   * INSERT and lookup (the prior workflow completed or was cancelled mid-flight).
-   */
-  async #initSingletonWorkflow(internalStatus: WorkflowStatusInternal, options: ClientEnqueueOptions): Promise<string> {
-    if (!options.deduplicationID) {
-      throw new DBOSInvalidWorkflowTransitionError("`duplicationPolicy: 'return-existing'` requires `deduplicationID`");
-    }
-    while (true) {
-      try {
-        await this.systemDatabase.initWorkflowStatus(
-          internalStatus,
-          randomUUID(),
-          undefined,
-          options.workflowIDReusePolicy,
-        );
-        return internalStatus.workflowUUID;
-      } catch (e) {
-        if (!(e instanceof DBOSQueueDuplicatedError)) throw e;
-        const existingID = await this.systemDatabase.getDeduplicatedWorkflow(
-          options.queueName,
-          options.deduplicationID,
-        );
-        if (existingID) return existingID;
-      }
-    }
-  }
-
-  /**
    * Enqueues a workflow for execution, where the workflow function definition is not
    *   available and may be implemented in another language.
    * @param options - Options for the enqueue operation, including queue name, workflow name, and other parameters.
@@ -446,21 +455,9 @@ export class DBOSClient {
     positionalArgs: unknown[],
     namedArgs?: { [key: string]: unknown },
   ): Promise<WorkflowHandle<T>> {
-    const internalStatus = await this.#buildEnqueueStatus(options, positionalArgs, namedArgs, 'portable');
-
-    let finalID: string;
-    if (options.duplicationPolicy === 'return-existing') {
-      finalID = await this.#initSingletonWorkflow(internalStatus, options);
-    } else {
-      await this.systemDatabase.initWorkflowStatus(
-        internalStatus,
-        randomUUID(),
-        undefined,
-        options.workflowIDReusePolicy,
-      );
-      finalID = internalStatus.workflowUUID;
-    }
-
+    const finalID = await this.#enqueueStep('DBOSClient.enqueuePortable', options, (resolved) =>
+      this.#buildEnqueueStatus(resolved, positionalArgs, namedArgs, 'portable'),
+    );
     return new ClientHandle<T>(this.systemDatabase, finalID, options.shardKey);
   }
 
