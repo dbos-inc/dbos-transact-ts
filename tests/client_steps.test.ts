@@ -435,6 +435,39 @@ describe('client-steps', () => {
     expect(upserts).not.toHaveBeenCalled();
   });
 
+  test('readStream from a workflow records each value to the workflow database', async () => {
+    const t = await newTargets();
+    const reads = jest.spyOn(clientSysdb(), 'readStreamValue');
+    const recordedOnClient = jest.spyOn(clientSysdb(), 'recordOperationResult');
+    const readAll = async (targets: Targets) => {
+      const values: string[] = [];
+      for await (const v of client.readStream<string>(targets.workflowID, 'stream')) values.push(v);
+      return values;
+    };
+    stepCall = readAll;
+    call = async (targets) => {
+      const values = await readAll(targets);
+      expect(await callingStep(targets)).toEqual(values);
+      return values;
+    };
+    const handle = await DBOS.startWorkflow(returningWorkflow)(t);
+    expect(await handle.getResult()).toEqual(['first', 'second']);
+    // One step per value read from the body and one for the end of the stream; the read in a step records nothing.
+    const steps = await stepsOf(handle.workflowID);
+    expect(steps.map((s) => [s.functionID, s.name])).toEqual([
+      [0, 'DBOSClient.readStream'],
+      [1, 'DBOSClient.readStream'],
+      [2, 'DBOSClient.readStream'],
+      [3, 'csCallingStep'],
+    ]);
+    expect(steps.slice(0, 2).map((s) => s.output)).toEqual(['first', 'second']);
+    expect(recordedOnClient).not.toHaveBeenCalled();
+
+    reads.mockClear();
+    expect(await replay(handle.workflowID)).toEqual(['first', 'second']);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
   // Runs a call in its own transaction on the system database, committed when the call succeeds.
   const inTransaction = async <R>(fn: (db: Client) => Promise<R>): Promise<R> => {
     const db = new Client({ connectionString: config.systemDatabaseUrl });

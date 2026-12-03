@@ -959,13 +959,15 @@ export class DBOSClient {
     key: string,
     options: ReadStreamOptions = {},
   ): AsyncGenerator<T, void, unknown> {
-    // A client never runs inside a workflow, so its reads are not checkpointed.
+    // From a workflow body, each value read is a step, recorded to the workflow's own database.
+    const exec = DBOSExecutor.globalInstance;
     yield* readStreamCore<T>(this.systemDatabase, this.serializer, workflowID, key, {
       offset: resolveStreamOffset(options),
       pollingIntervalMs: resolveStreamPollingIntervalMs(options) ?? this.systemDatabase.dbPollingIntervalStreamMs,
       timeoutMS: resolveStreamTimeoutMS(options),
-      functionName: DBOS_FUNCNAME_READSTREAM,
-      checkpoint: false,
+      functionName: 'DBOSClient.readStream',
+      checkpoint: exec !== undefined,
+      checkpointTo: exec && { sysdb: exec.systemDatabase, serializer: exec.serializer },
       shardKey: options.shardKey,
     });
   }

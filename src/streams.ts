@@ -31,6 +31,8 @@ export interface StreamReadParams {
   functionName: string;
   /** Whether a read from a workflow is recorded as a step. Client reads never are. */
   checkpoint: boolean;
+  /** The calling workflow's database and serializer, when they differ from the stream's, as for a client read. */
+  checkpointTo?: { sysdb: SystemDatabase; serializer: DBOSSerializer };
   /** The shard key of the workflow whose stream is read; required on a sharded system database. */
   shardKey?: string;
 }
@@ -189,7 +191,14 @@ export async function* readStreamCore<T>(
 ): AsyncGenerator<T, void, unknown> {
   const { pollingIntervalMs, timeoutMS, functionName } = params;
   let offset = params.offset;
-  const checkpointer = params.checkpoint ? new StreamReadCheckpointer(sysdb, serializer, key, functionName) : undefined;
+  const checkpointer = params.checkpoint
+    ? new StreamReadCheckpointer(
+        params.checkpointTo?.sysdb ?? sysdb,
+        params.checkpointTo?.serializer ?? serializer,
+        key,
+        functionName,
+      )
+    : undefined;
   // Bound per call, never across a yield, which would leak into the consumer's context.
   const targetKey = [[workflowID, params.shardKey]] as const;
   const payload = bindShardKeys(targetKey, () => sysdb.waiter(workflowID, key));
