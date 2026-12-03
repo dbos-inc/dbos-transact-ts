@@ -304,6 +304,81 @@ describe('client-steps', () => {
     expect(upserts).not.toHaveBeenCalled();
   });
 
+  // Runs a call in its own transaction on the system database, committed when the call succeeds.
+  const inTransaction = async <R>(fn: (db: Client) => Promise<R>): Promise<R> => {
+    const db = new Client({ connectionString: config.systemDatabaseUrl });
+    await db.connect();
+    try {
+      await db.query('BEGIN');
+      const result = await fn(db);
+      await db.query('COMMIT');
+      return result;
+    } finally {
+      await db.end();
+    }
+  };
+
+  interface RefusedCase {
+    call: (t: Targets) => Promise<unknown>;
+    // The error the call throws in a step, when it cannot succeed in this test setup.
+    stepError?: RegExp;
+    sharded?: false;
+  }
+
+  const refused: Record<string, RefusedCase> = {
+    enqueueInTransaction: {
+      call: (t) =>
+        inTransaction((db) => client.enqueueInTransaction(db, { queueName: t.queue, workflowName: 'csTarget' })),
+    },
+    enqueuePortableInTransaction: {
+      call: (t) =>
+        inTransaction((db) =>
+          client.enqueuePortableInTransaction(db, { queueName: t.queue, workflowName: 'csTarget' }, []),
+        ),
+      sharded: false,
+    },
+    sendInTransaction: {
+      call: (t) => inTransaction((db) => client.sendInTransaction(db, t.workflowID, 'message')),
+    },
+    // No external store is configured, so in a step the call gets as far as the store lookup.
+    loadExternalObject: {
+      call: () => client.loadExternalObject({} as never),
+      stepError: /External objects require externalStores/,
+    },
+    triggerSchedule: { call: (t) => client.triggerSchedule(t.schedule) },
+    backfillSchedule: { call: (t) => client.backfillSchedule(t.schedule, new Date(0), new Date(1)) },
+  };
+
+  test.each(Object.keys(refused))('%s is refused in a workflow body, before it takes a step ID', async (name) => {
+    const c = refused[name];
+    if (usingSharding() && c.sharded === false) return;
+    const t = await newTargets();
+    // The next step gets the step ID the refused call would have taken.
+    call = async (targets) => {
+      try {
+        await c.call(targets);
+      } finally {
+        await aStep();
+      }
+    };
+    const handle = await DBOS.startWorkflow(callingWorkflow)(t);
+    expect(await handle.getResult()).toBe(`DBOSClient.${name} cannot be called from a workflow; call it from a step`);
+    expect((await stepsOf(handle.workflowID)).map((s) => [s.name, s.functionID])).toEqual([['csStep', 0]]);
+
+    // Allowed in a step.
+    stepCall = async (targets) => {
+      await c.call(targets);
+      return 'allowed';
+    };
+    const stepped = await DBOS.startWorkflow(steppingWorkflow)(t);
+    const result = await stepped.getResult();
+    if (c.stepError) {
+      expect(result).toMatch(c.stepError);
+    } else {
+      expect(result).toBe('allowed');
+    }
+  });
+
   test('concurrent client calls in a workflow body take their step IDs in call order', async () => {
     const t = await newTargets();
     const created = `cs-sched-${randomUUID()}`;

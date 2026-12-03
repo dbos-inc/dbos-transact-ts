@@ -91,6 +91,14 @@ function clientStep<T>(name: string, fn: () => Promise<T>): Promise<T> {
 function retriedClientStep<T>(sysdb: SystemDatabase, name: string, fn: () => Promise<T>): Promise<T> {
   return clientStep(name, DBOS.isWithinWorkflow() ? () => sysdb.withDbRetry(fn) : fn);
 }
+
+/** Refuse, in a workflow body, a call that belongs in a step. */
+function refuseInWorkflowBody(method: string): void {
+  if (DBOS.isInWorkflow()) {
+    throw new DBOSError(`${method} cannot be called from a workflow; call it from a step`);
+  }
+}
+
 /** A clientStep for a call that returns a handle: the step records its workflow ID and shard key. */
 async function clientHandleStep<R>(
   sysdb: SystemDatabase,
@@ -475,6 +483,7 @@ export class DBOSClient {
     options: ClientEnqueueOptions,
     ...args: Parameters<T>
   ): Promise<WorkflowHandle<Awaited<ReturnType<T>>>> {
+    refuseInWorkflowBody('DBOSClient.enqueueInTransaction');
     const internalStatus = await this.#buildEnqueueStatus(options, args);
     const finalID = await this.#enqueueInTransaction(client, internalStatus, options);
     return new ClientHandle<Awaited<ReturnType<T>>>(this.systemDatabase, finalID, options.shardKey);
@@ -496,6 +505,7 @@ export class DBOSClient {
     positionalArgs: unknown[],
     namedArgs?: { [key: string]: unknown },
   ): Promise<WorkflowHandle<T>> {
+    refuseInWorkflowBody('DBOSClient.enqueuePortableInTransaction');
     const internalStatus = await this.#buildEnqueueStatus(options, positionalArgs, namedArgs, 'portable');
     const finalID = await this.#enqueueInTransaction(client, internalStatus, options);
     return new ClientHandle<T>(this.systemDatabase, finalID, options.shardKey);
@@ -644,6 +654,7 @@ export class DBOSClient {
    * @returns The stored value
    */
   async loadExternalObject<T>(ref: ExternalObjectRef<T>): Promise<T> {
+    refuseInWorkflowBody('DBOSClient.loadExternalObject');
     return (await this.#externalStorageOrThrow().get(ref)) as T;
   }
 
@@ -669,6 +680,7 @@ export class DBOSClient {
     idempotencyKey?: string,
     options?: ClientSendOptions,
   ): Promise<void> {
+    refuseInWorkflowBody('DBOSClient.sendInTransaction');
     const sermsg = await serializeValue(message, this.serializer, options?.serializationType);
     await this.systemDatabase.sendDirect(
       destinationID,
@@ -1142,11 +1154,13 @@ export class DBOSClient {
   }
 
   async triggerSchedule(name: string): Promise<WorkflowHandle<unknown>> {
+    refuseInWorkflowBody('DBOSClient.triggerSchedule');
     const workflowID = await triggerSchedule(this.systemDatabase, this.serializer, name);
     return new ClientHandle(this.systemDatabase, workflowID, await scheduleShardKey(this.systemDatabase, name));
   }
 
   async backfillSchedule(name: string, start: Date, end: Date): Promise<WorkflowHandle<unknown>[]> {
+    refuseInWorkflowBody('DBOSClient.backfillSchedule');
     const workflowIDs = await backfillSchedule(this.systemDatabase, this.serializer, name, start, end);
     const shardKey = await scheduleShardKey(this.systemDatabase, name);
     return workflowIDs.map((id) => new ClientHandle(this.systemDatabase, id, shardKey));
