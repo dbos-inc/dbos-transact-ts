@@ -46,6 +46,16 @@ export function validateWorkflowAttributes(attributes: unknown): void {
   }
 }
 
+export function validateWorkflowAttributesUpdate(attributes: unknown, merge: boolean): void {
+  if (attributes === undefined) {
+    throw new DBOSError('Invalid workflow attributes: must be a key-value object or null, got undefined.');
+  }
+  validateWorkflowAttributes(attributes);
+  if (merge && attributes === null) {
+    throw new DBOSError('Cannot merge null into workflow attributes');
+  }
+}
+
 /** On a workflow ID already in use: 'return-existing' (default) attaches to it; 'reject' throws an error `isWorkflowIDInUseError` matches. */
 export type WorkflowIDReusePolicy = 'return-existing' | 'reject';
 
