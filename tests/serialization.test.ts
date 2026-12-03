@@ -274,6 +274,22 @@ class PortableWorkflow {
     PortableWorkflow.lastWfid = DBOS.workflowID;
     throw new Error('Failed!');
   }
+
+  @DBOS.workflow({ serialization: 'portable' })
+  static async pwfStepError() {
+    try {
+      await DBOS.runStep(
+        async () => {
+          await Promise.resolve();
+          throw new Error('Step failed!');
+        },
+        { name: 'failingStep' },
+      );
+    } catch {
+      return 'caught';
+    }
+    return 'not thrown';
+  }
 }
 
 const simpleRecv = DBOS.registerWorkflow(
@@ -556,6 +572,29 @@ describe('portable-serialization-tests', () => {
       expect((e as PortableWorkflowError).message).toBe('Failed!');
       expect((e as PortableWorkflowError).name).toBe('Error');
       expect((e as object).constructor.name).toBe('PortableWorkflowError');
+    }
+    // A listing reads the error back as the workflow threw it, not as its stored text.
+    const listedError = (await DBOS.getWorkflowStatus(PortableWorkflow.lastWfid!))?.error;
+    expect(listedError).toBeInstanceOf(PortableWorkflowError);
+    expect((listedError as PortableWorkflowError).message).toBe('Failed!');
+  });
+
+  test('test-client-lists-portable-step-error', async () => {
+    const handle = await DBOS.startWorkflow(PortableWorkflow).pwfStepError();
+    await expect(handle.getResult()).resolves.toBe('caught');
+    // Stored portably, as an executor in another language records a step error.
+    await systemDBClient.query(
+      `UPDATE dbos.operation_outputs SET error = $1, serialization = $2 WHERE workflow_uuid = $3`,
+      [JSON.stringify({ name: 'Error', message: 'Step failed!' }), DBOSPortableJSON.name(), handle.workflowID],
+    );
+    const client = await DBOSClient.create({ systemDatabaseUrl: config.systemDatabaseUrl! });
+    try {
+      const steps = await client.listWorkflowSteps(handle.workflowID);
+      expect(steps).toHaveLength(1);
+      expect(steps![0].error).toBeInstanceOf(PortableWorkflowError);
+      expect((steps![0].error as PortableWorkflowError).message).toBe('Step failed!');
+    } finally {
+      await client.destroy();
     }
   });
 

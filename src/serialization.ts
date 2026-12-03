@@ -515,7 +515,8 @@ export async function safeParsePositionalArgs(
 
 export async function safeParseError(serializer: DBOSSerializer, val: string, serialization: string | null) {
   try {
-    return await deserializeResError(val, serialization, serializer);
+    // Revived, not thrown: a portable-format error is listed like any other.
+    return await reviveResError(val, serialization, serializer);
   } catch (e) {
     return new Error(val);
   }

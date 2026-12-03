@@ -67,6 +67,105 @@ describe('enterprise-loader', () => {
     );
     expect(created).not.toHaveBeenCalled();
   });
+
+  test('a conductorKey client takes its Conductor URL from DBOS_DOMAIN unless given one', async () => {
+    const made: enterprise.ConductorClientOptions[] = [];
+    let stopped = 0;
+    class RecordingClient {
+      constructor(options: enterprise.ConductorClientOptions) {
+        made.push(options);
+      }
+      checkConnection() {
+        return Promise.resolve();
+      }
+      stop() {
+        stopped += 1;
+        return Promise.resolve();
+      }
+    }
+    jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: RecordingClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    const created = jest.spyOn(systemDatabase, 'createSystemDatabase');
+    const originalDomain = process.env.DBOS_DOMAIN;
+    process.env.DBOS_DOMAIN = 'conductor.example';
+    try {
+      const client = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
+      expect(made[0]).toMatchObject({
+        conductorURL: 'wss://conductor.example/conductor/v1alpha1',
+        conductorKey: 'k',
+        appName: 'a',
+      });
+      expect(client.applicationName).toBe('a');
+      await client.destroy();
+      expect(stopped).toBe(1);
+      await (await DBOSClient.create({ conductorKey: 'k', conductorURL: 'ws://mine', applicationName: 'a' })).destroy();
+      expect(made[1].conductorURL).toBe('ws://mine');
+      // Through Conductor, the client opens no system database.
+      expect(created).not.toHaveBeenCalled();
+    } finally {
+      if (originalDomain === undefined) {
+        delete process.env.DBOS_DOMAIN;
+      } else {
+        process.env.DBOS_DOMAIN = originalDomain;
+      }
+    }
+  });
+
+  test('a conductorKey client is refused with a system database, or without its application', async () => {
+    const load = jest.spyOn(enterprise, 'load');
+    await expect(
+      DBOSClient.create({ conductorKey: 'k', applicationName: 'a', systemDatabaseUrl: 'postgresql://localhost/x' }),
+    ).rejects.toThrow('A DBOSClient takes either a conductorKey or a system database, not both.');
+    await expect(DBOSClient.create({ conductorURL: 'ws://mine', applicationName: 'a' })).rejects.toThrow(
+      'requires a conductorKey and an applicationName',
+    );
+    await expect(DBOSClient.create({ conductorKey: 'k' })).rejects.toThrow(
+      'requires a conductorKey and an applicationName',
+    );
+    await expect(DBOSClient.create({ conductorKey: 'k', applicationName: 'a', sharding: true })).rejects.toThrow(
+      'sharding, externalStores and workflowArchive are not supported with a conductorKey.',
+    );
+    // Refused before the package is loaded.
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  test('a conductorKey client that cannot connect is stopped', async () => {
+    let stopped = 0;
+    class UnreachableClient {
+      checkConnection() {
+        return Promise.reject(new Error('Not connected to Conductor'));
+      }
+      stop() {
+        stopped += 1;
+        return Promise.resolve();
+      }
+    }
+    jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: UnreachableClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    await expect(DBOSClient.create({ conductorKey: 'k', applicationName: 'a' })).rejects.toThrow(
+      'Not connected to Conductor',
+    );
+    expect(stopped).toBe(1);
+    // A lazy client does not try.
+    await (await DBOSClient.create({ conductorKey: 'k', applicationName: 'a', lazy: true })).destroy();
+    expect(stopped).toBe(2);
+  });
 });
 
 describe('enterprise-launch', () => {
@@ -136,6 +235,7 @@ describe('enterprise-launch', () => {
     }
     jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
       ConductorWebsocket: FakeConductor,
+      ConductorClient: class {},
       AutoUpgradePass: FakePass,
       ShardedSystemDatabase: class {},
       Suspend: class {},

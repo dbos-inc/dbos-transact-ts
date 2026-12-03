@@ -81,6 +81,7 @@ class FakeArchiver implements enterprise.Archiver {
 function fakeEnterprise(): Partial<enterprise.Enterprise> {
   return {
     ConductorWebsocket: class {} as unknown as enterprise.ConductorFactory,
+    ConductorClient: class {} as unknown as enterprise.ConductorClientFactory,
     AutoUpgradePass: class {} as unknown as enterprise.AutoUpgradePassFactory,
     ShardedSystemDatabase: class {} as unknown as enterprise.ShardedSystemDatabaseFactory,
     Suspend: class {} as unknown as enterprise.SuspendFactory,
