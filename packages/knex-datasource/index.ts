@@ -204,7 +204,7 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
           async (client) => {
             // execute user's transaction function
             const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-              return (await func.call(target, ...args)) as Return;
+              return await func.call(target, ...args);
             });
 
             // save the output of read/write transactions

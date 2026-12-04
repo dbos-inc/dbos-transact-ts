@@ -1009,7 +1009,7 @@ export class DBOSExecutor {
               pendingAdopt = `Workflow ${workflowID} was cancelled during execution. Waiting for the recorded outcome`;
             } else {
               const e = new DBOSAwaitedWorkflowCancelledError(err.workflowID);
-              const { recorded } = await handleWorkflowError(e as Error, this);
+              const { recorded } = await handleWorkflowError(e, this);
               if (recorded) {
                 throw e;
               }

@@ -4076,9 +4076,7 @@ describe('dequeue-dispatch-cost', () => {
   test('batch-status-fetch-failure-falls-back-to-single-reads', async () => {
     const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
     // Every batch fetch fails, so each claim is only dispatchable via its own re-read.
-    jest
-      .spyOn(sysdb, 'getWorkflowStatuses')
-      .mockRejectedValue(new Error('Connection terminated unexpectedly') as never);
+    jest.spyOn(sysdb, 'getWorkflowStatuses').mockRejectedValue(new Error('Connection terminated unexpectedly'));
 
     const count = 3;
     const handles: WorkflowHandle<number>[] = [];
@@ -4410,7 +4408,7 @@ describe('partition-queue-limits', () => {
     // A deprecated argument cannot be combined with the one replacing it.
     await expect(register({ concurrency: 1, globalConcurrency: 1 })).rejects.toThrow('set only one of them');
     // Options removed in 5.0 fail loudly for callers TypeScript cannot check, whatever their value.
-    const removed = (params: Record<string, unknown>) => register(params as QueueParameters);
+    const removed = (params: Record<string, unknown>) => register(params);
     await expect(removed({ partitionQueue: true })).rejects.toThrow(
       'partitionQueue was removed: set partitionConcurrency',
     );

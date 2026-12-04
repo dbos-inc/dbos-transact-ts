@@ -700,7 +700,7 @@ describe('workflow-management-tests', () => {
     const originalQuery = pool.query.bind(pool) as (text: unknown, params?: unknown) => Promise<unknown>;
     let calls = 0;
     // Fail the first child lookup for the target with a connection error.
-    const spy = jest.spyOn(pool, 'query').mockImplementation(((text: unknown, params?: unknown) => {
+    const spy = jest.spyOn(pool, 'query').mockImplementation((text: unknown, params?: unknown) => {
       const ids = Array.isArray(params) ? (params[0] as unknown) : undefined;
       if (
         typeof text === 'string' &&
@@ -714,7 +714,7 @@ describe('workflow-management-tests', () => {
         }
       }
       return originalQuery(text, params);
-    }) as never);
+    });
     try {
       const handle = await DBOS.startWorkflow(cancelWithChildrenWorkflow)(targetID);
       await handle.getResult();

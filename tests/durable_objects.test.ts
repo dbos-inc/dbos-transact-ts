@@ -96,9 +96,9 @@ class Counter extends ConfiguredInstance {
 const counter = new Counter('counter-a');
 // Unbound, as batch enqueue takes the target separately.
 // eslint-disable-next-line @typescript-eslint/unbound-method
-const agentOnMessage = Agent.prototype.onMessage as (text: string) => Promise<string>;
+const agentOnMessage = Agent.prototype.onMessage;
 // eslint-disable-next-line @typescript-eslint/unbound-method
-const counterAdd = Counter.prototype.add as (x: number) => Promise<string>;
+const counterAdd = Counter.prototype.add;
 
 describe('durable object registration', () => {
   test('refs are built only by ref() and carry their identity', () => {

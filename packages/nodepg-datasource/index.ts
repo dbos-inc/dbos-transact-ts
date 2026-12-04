@@ -225,7 +225,7 @@ class NodePostgresTransactionHandler implements DataSourceTransactionHandler {
         const result = await this.#transaction<Return>(async (client) => {
           // execute user's transaction function
           const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-            return (await func.call(target, ...args)) as Return;
+            return await func.call(target, ...args);
           });
 
           // save the output of read/write transactions

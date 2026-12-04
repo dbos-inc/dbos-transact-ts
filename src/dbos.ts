@@ -721,7 +721,7 @@ export class StepReservation {
     return await DBOSExecutor.globalInstance!.callStepFunctionAt<[], Return>(
       this.stepID,
       this.ctx,
-      func as unknown as TypedAsyncFunction<[], Return>,
+      func,
       name,
       config,
       null,
@@ -2518,8 +2518,8 @@ export class DBOS {
     // Static workflows would run without their object; inherited workflows need a registered base.
     for (let c: unknown = cls; c && c !== DurableObject && c !== Object; c = Object.getPrototypeOf(c)) {
       const isOwn = c === cls;
-      const registeredBase = !isOwn && getDurableObjectInfo(c as object) !== undefined;
-      for (const op of getOwnClassOperations(c as object)) {
+      const registeredBase = !isOwn && getDurableObjectInfo(c) !== undefined;
+      for (const op of getOwnClassOperations(c)) {
         if (!op.workflowConfig) continue;
         const where = isOwn ? '' : ` inherited from ${(c as { name: string }).name}`;
         if (!op.isInstance) {
@@ -2939,13 +2939,7 @@ export class DBOS {
           // There should probably be checks here about the compatibility of the StepConfig...
           return callFunc.call(this, ...rawArgs);
         }
-        return await DBOSExecutor.globalInstance!.callStepFunction(
-          callFunc as TypedAsyncFunction<Args, Return>,
-          name,
-          config,
-          inst ?? null,
-          ...rawArgs,
-        );
+        return await DBOSExecutor.globalInstance!.callStepFunction(callFunc, name, config, inst ?? null, ...rawArgs);
       }
 
       return callFunc.call(this, ...rawArgs);
@@ -2976,12 +2970,7 @@ export class DBOS {
         // There should probably be checks here about the compatibility of the StepConfig...
         return func();
       }
-      return DBOSExecutor.globalInstance!.callStepFunction<[], Return>(
-        func as unknown as TypedAsyncFunction<[], Return>,
-        name,
-        config,
-        null,
-      );
+      return DBOSExecutor.globalInstance!.callStepFunction<[], Return>(func, name, config, null);
     }
 
     return func();

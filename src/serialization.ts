@@ -259,7 +259,7 @@ function attachFunctionStubs(original: AnyObject, deserialized: AnyObject, path:
 
         if (!shouldRecurse(childO, childD)) continue;
 
-        pairQueue.push({ o: childO as AnyObject, d: childD as AnyObject, p: [...p, key] });
+        pairQueue.push({ o: childO, d: childD as AnyObject, p: [...p, key] });
       } catch {
         // Ignore property accessors that throw
       }
@@ -271,7 +271,7 @@ function attachFunctionStubs(original: AnyObject, deserialized: AnyObject, path:
         const vD = (d as Map<unknown, unknown>).get(k);
         if (shouldRecurse(vO, vD)) {
           const step = isIndexableKey(k) ? String(k) : '[MapValue]';
-          pairQueue.push({ o: vO as AnyObject, d: vD as AnyObject, p: [...p, step] });
+          pairQueue.push({ o: vO, d: vD as AnyObject, p: [...p, step] });
         }
       }
     }
@@ -282,7 +282,7 @@ function attachFunctionStubs(original: AnyObject, deserialized: AnyObject, path:
         const vO = arrO[i];
         const vD = arrD[i];
         if (shouldRecurse(vO, vD)) {
-          pairQueue.push({ o: vO as AnyObject, d: vD as AnyObject, p: [...p, i] });
+          pairQueue.push({ o: vO, d: vD as AnyObject, p: [...p, i] });
         }
       }
     }
@@ -406,7 +406,7 @@ function serializeErrorWithCause(value: unknown, ancestors: Set<object> = new Se
   if (!(value instanceof Error)) return serializeError(value);
   if (ancestors.has(value)) return '[Circular]';
   const out = serializeError(value);
-  if (typeof out === 'object' && out !== null) addNestedErrors(out as Record<string, unknown>, value, ancestors);
+  if (typeof out === 'object' && out !== null) addNestedErrors(out, value, ancestors);
   return out;
 }
 
@@ -559,7 +559,7 @@ export async function serializeArgs(
 ): Promise<{ serializedValue: string | null; serialization: string | null }> {
   if (serializationFormat === 'portable') {
     return {
-      serializedValue: DBOSPortableJSON.stringify({ positionalArgs, namedArgs } as JsonWorkflowArgs),
+      serializedValue: DBOSPortableJSON.stringify({ positionalArgs, namedArgs }),
       serialization: DBOSPortableJSON.name(),
     };
   }
@@ -598,7 +598,7 @@ export async function serializeResErrorWithSerializer(
         message: err.message,
         code: (err as { code?: unknown }).code,
         data: (err as { data?: JsonValue }).data,
-      } as JsonWorkflowErrorData),
+      }),
       serialization: DBOSPortableJSON.name(),
     };
   }

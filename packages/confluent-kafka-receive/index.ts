@@ -447,7 +447,7 @@ export class ConfluentKafkaReceiver implements DBOSLifecycleCallback {
         // Pass the leader epoch through. The client accepts it and asks callers to supply it, but
         // only types the one-argument form, so a cast is needed. Without it the offset commits with
         // epoch -1, which defeats the broker's log-truncation detection (KIP-320).
-        (payload.resolveOffset as (offset: string, leaderEpoch?: number) => void)(message.offset, message.leaderEpoch);
+        payload.resolveOffset(message.offset, message.leaderEpoch);
       }
       await payload.heartbeat();
     }
