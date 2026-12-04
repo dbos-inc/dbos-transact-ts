@@ -443,11 +443,12 @@ export class ConfluentKafkaReceiver implements DBOSLifecycleCallback {
 
       // Every message in the chunk is now handled (enqueued or dropped), so advance past all of
       // them: a poison message must not be redelivered forever.
+      // Pass the leader epoch through. The client accepts it and asks callers to supply it, but
+      // only types the one-argument form, so the two-argument type is declared here. Without it the
+      // offset commits with epoch -1, which defeats the broker's log-truncation detection (KIP-320).
+      const resolveOffset: (offset: string, leaderEpoch?: number) => void = payload.resolveOffset.bind(payload);
       for (const message of chunk) {
-        // Pass the leader epoch through. The client accepts it and asks callers to supply it, but
-        // only types the one-argument form, so a cast is needed. Without it the offset commits with
-        // epoch -1, which defeats the broker's log-truncation detection (KIP-320).
-        payload.resolveOffset(message.offset, message.leaderEpoch);
+        resolveOffset(message.offset, message.leaderEpoch);
       }
       await payload.heartbeat();
     }
