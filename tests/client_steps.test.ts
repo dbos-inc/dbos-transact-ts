@@ -124,11 +124,12 @@ describe('client-steps', () => {
   const cases: Record<string, StepCase> = {
     enqueue: {
       steps: ['DBOSClient.enqueue'],
-      call: (t) => client.enqueue({ queueName: t.queue, workflowName: 'csTarget' }),
+      call: (t) => client.enqueue({ queueName: t.queue, workflowName: 'csTarget', shardKey: DBOS.shardKey }),
     },
     enqueuePortable: {
       steps: ['DBOSClient.enqueuePortable'],
-      call: (t) => client.enqueuePortable({ queueName: t.queue, workflowName: 'csTarget' }, []),
+      call: (t) =>
+        client.enqueuePortable({ queueName: t.queue, workflowName: 'csTarget', shardKey: DBOS.shardKey }, []),
     },
     getResult: { steps: ['DBOSClient.getResult'], call: (t) => client.retrieveWorkflow(t.workflowID).getResult() },
     getStatus: { steps: ['DBOSClient.getStatus'], call: (t) => client.retrieveWorkflow(t.workflowID).getStatus() },
@@ -310,7 +311,11 @@ describe('client-steps', () => {
     const t = await newTargets();
     const inserts = jest.spyOn(clientSysdb(), 'initWorkflowStatus');
     call = async (targets) => {
-      const child = await client.enqueue({ queueName: targets.queue, workflowName: 'csTarget' });
+      const child = await client.enqueue({
+        queueName: targets.queue,
+        workflowName: 'csTarget',
+        shardKey: DBOS.shardKey,
+      });
       await aStep();
       return child.workflowID;
     };
@@ -345,21 +350,22 @@ describe('client-steps', () => {
       workflowID: childID,
       workflowIDReusePolicy: 'reject' as const,
     };
-    call = () => client.enqueue(options);
+    // On a sharded database a client enqueue names its key; the child takes its parent's.
+    call = () => client.enqueue({ ...options, shardKey: DBOS.shardKey });
     const handle = await DBOS.startWorkflow(callingWorkflow)(t);
     expect(await handle.getResult()).toBeNull();
+    const parentKey = (await DBOS.getWorkflowStatus(handle.workflowID))?.shardKey;
 
     const db = new Client({ connectionString: config.systemDatabaseUrl });
     await db.connect();
     try {
       // The child's creator_xid names the parent's step: application, parent key, parent ID, step ID.
       const appName = DBOSExecutor.globalInstance!.systemDatabase.appName ?? '';
-      const parentKey = (await DBOS.getWorkflowStatus(handle.workflowID))?.shardKey ?? '';
       const row = await db.query<{ creator_xid: string }>(
         'SELECT creator_xid FROM dbos.workflow_status WHERE workflow_uuid = $1',
         [childID],
       );
-      expect(row.rows.map((r) => r.creator_xid)).toEqual([`${appName}:${parentKey}:${handle.workflowID}:0`]);
+      expect(row.rows.map((r) => r.creator_xid)).toEqual([`${appName}:${parentKey ?? ''}:${handle.workflowID}:0`]);
 
       // The step inserted its child, then crashed before it was recorded: running it again is no reuse.
       await db.query('DELETE FROM dbos.operation_outputs WHERE workflow_uuid = $1', [handle.workflowID]);
@@ -372,7 +378,7 @@ describe('client-steps', () => {
     ]);
 
     // A caller outside a workflow did not create the row.
-    await expect(client.enqueue(options)).rejects.toBeInstanceOf(DBOSWorkflowIDInUseError);
+    await expect(client.enqueue({ ...options, shardKey: parentKey })).rejects.toBeInstanceOf(DBOSWorkflowIDInUseError);
   });
 
   test('an enqueue retried after its insert committed recognizes its own row', async () => {
