@@ -178,6 +178,26 @@ describeIf('cockroachdb', () => {
     expect(match?.priority).toBe(0);
   });
 
+  test('batch-attribute-update', async () => {
+    const sysDB = DBOSExecutor.globalInstance!.systemDatabase;
+    const ids: string[] = [];
+    for (const attributes of [{ stale: true, keep: 1 }, undefined]) {
+      const handle = await DBOS.startWorkflow(CRDBTestClass, { workflowAttributes: attributes }).testWorkflow('attrs');
+      await handle.getResult();
+      ids.push(handle.workflowID);
+    }
+
+    await sysDB.updateWorkflowAttributes(ids, { ticket: 'INC-412', note: null }, true, ['stale']);
+    expect((await DBOS.getWorkflowStatus(ids[0]))?.attributes).toEqual({ keep: 1, ticket: 'INC-412', note: null });
+    expect((await DBOS.getWorkflowStatus(ids[1]))?.attributes).toEqual({ ticket: 'INC-412', note: null });
+
+    const missing = randomUUID();
+    await expect(sysDB.updateWorkflowAttributes([ids[0], missing], { a: 1 }, true)).rejects.toMatchObject({
+      missingWorkflowIDs: [missing],
+    });
+    expect((await DBOS.getWorkflowStatus(ids[0]))?.attributes).toEqual({ keep: 1, ticket: 'INC-412', note: null });
+  });
+
   test('list-workflow-steps', async () => {
     const handle = await DBOS.startWorkflow(CRDBTestClass).testWorkflow('steps');
     await handle.getResult();

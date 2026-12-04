@@ -43,6 +43,16 @@ export class DBOSNonExistentWorkflowError extends DBOSError {
   }
 }
 
+/** Thrown when a batch refuses because some of its workflows do not exist; nothing was changed. */
+export class DBOSNonExistentWorkflowsError extends DBOSNonExistentWorkflowError {
+  /** Every missing workflow ID: read them here, never from the message. */
+  readonly missingWorkflowIDs: string[];
+  constructor(missingWorkflowIDs: readonly string[]) {
+    super(`Workflow ${missingWorkflowIDs.join(', ')} does not exist`);
+    this.missingWorkflowIDs = [...missingWorkflowIDs];
+  }
+}
+
 const MaxRecoveryAttemptsExceededError = 18;
 export class DBOSMaxRecoveryAttemptsExceededError extends DBOSError {
   constructor(workflowID: string, maxRetries?: number) {

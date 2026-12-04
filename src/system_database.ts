@@ -4,6 +4,7 @@ import type { DatabaseError } from 'pg';
 import {
   DBOSWorkflowConflictError,
   DBOSNonExistentWorkflowError,
+  DBOSNonExistentWorkflowsError,
   DBOSConflictingWorkflowError,
   DBOSWorkflowIDInUseError,
   DBOSUnexpectedStepError,
@@ -2960,25 +2961,58 @@ export class SystemDatabase {
     );
   }
 
+  /**
+   * Replace the custom attributes of one or many workflows; `null` clears them.
+   * With `merge`, write the given top-level keys and delete the `remove` keys instead, keeping every other key.
+   * All or nothing: if any workflow is missing, throw naming every missing ID and change nothing.
+   */
   @dbRetry()
   async updateWorkflowAttributes(
-    workflowID: string,
+    workflowIDs: string | readonly string[],
     attributes: Record<string, unknown> | null,
     merge: boolean = false,
+    remove: readonly string[] = [],
   ): Promise<void> {
     validateWorkflowAttributesUpdate(attributes, merge);
+    if (remove.length > 0 && !merge) {
+      throw new DBOSError('Removing attribute keys requires merge');
+    }
+    const conflicting = remove.filter((key) => attributes !== null && Object.hasOwn(attributes, key));
+    if (conflicting.length > 0) {
+      throw new DBOSError(`Attribute keys both set and removed: ${conflicting.join(', ')}`);
+    }
+    const ids = [...new Set(typeof workflowIDs === 'string' ? [workflowIDs] : workflowIDs)];
+    if (ids.length === 0) {
+      return;
+    }
     const params: unknown[] = [attributes === null ? null : JSON.stringify(attributes)];
-    const value = merge
-      ? `CASE WHEN jsonb_typeof(attributes) = 'object' THEN attributes ELSE '{}'::jsonb END || $1::jsonb`
-      : `$1::jsonb`;
-    const result = await this.pool.query(
-      `UPDATE "${this.schemaName}".workflow_status
-       SET attributes = ${value}, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
-       WHERE ${this.wf(undefined, workflowID, params)}`,
-      params,
-    );
-    if (result.rowCount === 0) {
-      throw new DBOSNonExistentWorkflowError(`Workflow ${workflowID} does not exist`);
+    let value = `$1::jsonb`;
+    if (merge) {
+      params.push(remove);
+      value = `(CASE WHEN jsonb_typeof(attributes) = 'object' THEN attributes ELSE '{}'::jsonb END || $1::jsonb) - $2::text[]`;
+    }
+    const client = await this.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      const { rows } = await client.query<{ workflow_uuid: string }>(
+        `UPDATE "${this.schemaName}".workflow_status
+         SET attributes = ${value}, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
+         WHERE ${this.wfIn(undefined, ids, params)}
+         RETURNING workflow_uuid`,
+        params,
+      );
+      const updated = new Set(rows.map((r) => r.workflow_uuid));
+      const missing = ids.filter((id) => !updated.has(id));
+      if (missing.length > 0) {
+        throw new DBOSNonExistentWorkflowsError(missing);
+      }
+      await client.query('COMMIT');
+    } catch (e) {
+      // Swallowed: a rollback failure must not mask why we are rolling back.
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
     }
   }
 
