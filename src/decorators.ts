@@ -2,6 +2,7 @@ import { WorkflowConfig } from './workflow';
 import { StepConfig, validateStepConfig } from './step';
 import { DBOSConflictingRegistrationError, DBOSNotRegisteredError } from './error';
 import { DataSourceTransactionHandler } from './datasource';
+import { clearDurableObjects } from './durable_object';
 
 // #region Alert handler
 
@@ -69,6 +70,8 @@ export interface MethodRegistrationBase {
   workflowConfig?: WorkflowConfig;
   stepConfig?: StepConfig;
   isInstance: boolean;
+  // Set on the methods of a class registered as a durable object; they run on a ref as `this`.
+  isDurableObjectMethod?: boolean;
 
   // This is for any class or object to keep stuff associated with a class
   externalRegInfo: Map<AnyConstructor | object | string, unknown>;
@@ -90,6 +93,7 @@ export class MethodRegistration<This, Args extends unknown[], Return> implements
 
   // Validates (and may transform) arguments before the function runs; set from a workflow's inputSchema.
   validateArgs?: (args: unknown[]) => unknown[];
+  isDurableObjectMethod?: boolean;
 
   constructor(
     classReg: ClassRegistration,
@@ -244,7 +248,7 @@ export function recordDBOSShutdown() {
   dbosLaunchPoint = undefined;
 }
 
-function ensureDBOSIsNotLaunched() {
+export function ensureDBOSIsNotLaunched() {
   if (dbosLaunchPoint) {
     throw new DBOSConflictingRegistrationError(
       `DBOS code is being registered after DBOS.launch().  DBOS was launched from:\n${dbosLaunchPoint.join('\n')}\n`,
@@ -263,6 +267,7 @@ export function clearAllRegistrations() {
   functionToRegistration.clear();
   classesByName.clear();
   classesByCtor.clear();
+  clearDurableObjects();
   transactionalDataSources.clear();
   alertHandler = undefined;
 }
@@ -487,6 +492,40 @@ export function getClassRegistration(target: object, create: boolean) {
     name: regTarget.name,
   });
   return { regTarget, reg: classesByCtor.get(regTarget)! };
+}
+
+/** The name an alias such as `@DBOS.className` registered a class under, if it differs from the class's own. */
+export function getClassAlias(ctor: object): string | undefined {
+  const entry = classesByCtor.get(ctor as AnyConstructor);
+  return entry && entry.name !== (ctor as AnyConstructor).name ? entry.name : undefined;
+}
+
+/** Whether a class other than `ctor` is registered, or will be at launch, under `name`. */
+export function isClassNameInUse(name: string, ctor: object): boolean {
+  for (const [c, entry] of classesByCtor) {
+    if (c !== ctor && entry.name === name) return true;
+  }
+  const byName = classesByName.get(name);
+  return byName !== undefined && byName.ctor !== ctor;
+}
+
+/** Register `ctor`'s operations under `name` at launch, as `@DBOS.className` does. */
+export function setClassAlias(ctor: object, name: string) {
+  getClassRegistration(ctor, true).reg!.name = name;
+}
+
+/** The operation registered as `name` on `ctor` or its nearest base that has one. */
+export function findClassOperation(ctor: object, name: string): MethodRegistrationBase | undefined {
+  for (let c: object | null = ctor; c && c !== Function.prototype; c = Object.getPrototypeOf(c) as object | null) {
+    const op = classesByCtor.get(c as AnyConstructor)?.reg.registeredOperationsByName.get(name);
+    if (op) return op;
+  }
+  return undefined;
+}
+
+/** The operations registered on exactly this class, not its bases. */
+export function getOwnClassOperations(ctor: object): MethodRegistrationBase[] {
+  return [...(getClassRegistration(ctor, false).reg?.reg.allRegisteredOperations.values() ?? [])];
 }
 
 export function getAllRegisteredClassNames() {

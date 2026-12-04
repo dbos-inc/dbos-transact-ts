@@ -35,6 +35,10 @@ export interface EnqueueWorkflowOptions {
   workflowClassName?: string;
   /** The ConfiguredInstance containing the method to invoke, if any. */
   workflowConfigName?: string;
+  /** The durable object type whose method to invoke; given with `objectID`, never with `workflowClassName` or `workflowConfigName`. */
+  objectName?: string;
+  /** The ID of the durable object to run the method on; given with `objectName`. */
+  objectID?: string;
   /** An identifier for the workflow, for idempotency. A new UUID if unset. */
   workflowID?: string;
   /** How to handle a `workflowID` already in use, whatever its status. Defaults to `'return-existing'`; match a rejection with `isWorkflowIDInUseError`. */
@@ -96,6 +100,7 @@ export async function buildEnqueueStatus(
     );
   }
   validateShardKey(options.shardKey);
+  validateObjectOptions(options);
   const workflowUUID = options.workflowID ?? randomUUID();
   const serparam = await serializeArgs(
     positionalArgs,
@@ -134,7 +139,29 @@ export async function buildEnqueueStatus(
     attributes: options.attributes,
     applicationName: options.applicationName,
     shardKey: options.shardKey,
+    objectName: options.objectName,
+    objectID: options.objectID,
   };
+}
+
+/** Require a durable object's name and ID together, non-empty, and never with a class or configured instance. */
+export function validateObjectOptions(options: {
+  objectName?: string;
+  objectID?: string;
+  workflowClassName?: string;
+  workflowConfigName?: string;
+}): void {
+  const { objectName, objectID } = options;
+  if (objectName === undefined && objectID === undefined) return;
+  if (objectName === undefined || objectID === undefined) {
+    throw new DBOSError('objectName and objectID must be given together');
+  }
+  if (objectName === '' || objectID === '') {
+    throw new DBOSError('objectName and objectID cannot be empty');
+  }
+  if (options.workflowClassName || options.workflowConfigName) {
+    throw new DBOSError('objectName and objectID cannot be combined with workflowClassName or workflowConfigName');
+  }
 }
 
 export async function insertEnqueueStatus(

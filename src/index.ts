@@ -56,6 +56,8 @@ export { SerializationRecipe, DBOSSerializer } from './serialization';
 export { StepConfig } from './step';
 
 export { FunctionName, ConfiguredInstance } from './decorators';
+export { DurableObject, DurableObjectState } from './durable_object';
+export type { DurableObjectClass, DurableObjectConfig, DurableObjectStateOptions } from './durable_object';
 
 export { DBOSConfig, OtelAttributeFormat } from './dbos-executor';
 

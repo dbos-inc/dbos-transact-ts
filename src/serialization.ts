@@ -113,6 +113,13 @@ export const DBOSJSON: {
 function portableJsonReplacer(_key: string, value: unknown): unknown {
   if (value instanceof Date) return value.toISOString();
 
+  // A durable object ref has no portable form: other languages couldn't rebuild it.
+  if (typeof value === 'object' && value !== null && Symbol.for('dbos.durableObject') in value) {
+    throw new TypeError(
+      'Durable object refs cannot be serialized under portable serialization; pass the object ID instead',
+    );
+  }
+
   if (typeof value === 'bigint') return value.toString(10);
 
   if (value instanceof Map) {

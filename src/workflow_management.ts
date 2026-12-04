@@ -231,6 +231,8 @@ export async function toWorkflowStatus(
     applicationName: internal.applicationName,
     shardKey: internal.shardKey,
     parentShardKey: internal.parentShardKey,
+    objectName: internal.objectName,
+    objectID: internal.objectID,
   };
 }
 

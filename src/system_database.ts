@@ -246,6 +246,11 @@ export interface WorkflowScheduleInternal {
   applicationName?: string;
   // Shard key the schedule's workflows run under; undefined on an unsharded database.
   shardKey?: string;
+  // Durable object whose method the schedule runs; undefined otherwise.
+  objectName?: string;
+  objectID?: string;
+  // Partition the schedule's runs are enqueued under.
+  queuePartitionKey?: string;
 }
 
 // Definition fields updateSchedule can change in place. Only the keys present are updated; runtime state (schedule_id, status, last_fired_at) is left untouched.
@@ -273,6 +278,21 @@ export interface ApplicationRowCounts {
   versions: number;
   workflows: number;
   steps: number;
+  objectState: number;
+}
+
+/** One stored value of a durable object's state, still serialized. */
+export interface ObjectStateRow {
+  key: string;
+  value: string | null;
+  serialization: string | null;
+}
+
+/** One write to a durable object's state; values are already serialized. */
+export interface ObjectStateWrite {
+  values?: ObjectStateRow[];
+  clearKeys?: string[];
+  clearAll?: boolean;
 }
 
 // Workflows re-owned per transaction by a rename.
@@ -383,6 +403,9 @@ export interface WorkflowStatusInternal {
   shardKey?: string;
   // The parent workflow's shard key; undefined on an unsharded database.
   parentShardKey?: string;
+  // The durable object this workflow method runs on; both set or both unset.
+  objectName?: string;
+  objectID?: string;
 }
 
 export interface EnqueueOptions {
@@ -420,6 +443,11 @@ export interface DebounceParams {
   serialization: string | null;
   // The application the bounce acts for; undefined means the enqueuer's own.
   applicationName?: string;
+  // Where the debounced workflow runs; a bounce never moves a run to another partition, instance or object.
+  queuePartitionKey?: string;
+  workflowConfigName?: string;
+  objectName?: string;
+  objectID?: string;
 }
 
 export interface DebounceResult {
@@ -434,6 +462,8 @@ export interface DebounceResult {
   holderWorkflowClassName: string | null;
   // The holder's owning application; a mismatch means the collision is across applications.
   holderApplicationName: string | null;
+  // Whether the holder runs on the caller's partition, instance and object; missing on checkpoints recorded before it existed.
+  holderIdentityMatches?: boolean;
 }
 
 // How to handle a collision with another workflow that has the same `enqueueOptions.deduplicationID`
@@ -719,6 +749,8 @@ export interface InsertWorkflowResult {
   executor_id: string | null;
   creator_xid: string | null;
   serialization: string | null;
+  object_name: string | null;
+  object_id: string | null;
 }
 
 function mapVersionInfo(row: application_versions): VersionInfo {
@@ -732,7 +764,7 @@ function mapVersionInfo(row: application_versions): VersionInfo {
 }
 
 const SCHEDULE_COLUMNS =
-  'schedule_id, schedule_name, workflow_name, workflow_class_name, schedule, status, context, last_fired_at, automatic_backfill, cron_timezone, queue_name, application_name';
+  'schedule_id, schedule_name, workflow_name, workflow_class_name, schedule, status, context, last_fired_at, automatic_backfill, cron_timezone, queue_name, application_name, object_name, object_id, queue_partition_key';
 
 /** A schedule's own columns, as a new row stores them. */
 function scheduleRow(schedule: WorkflowScheduleInternal, owner: string | undefined): Record<string, unknown> {
@@ -749,6 +781,9 @@ function scheduleRow(schedule: WorkflowScheduleInternal, owner: string | undefin
     cron_timezone: schedule.cronTimezone,
     queue_name: schedule.queueName,
     application_name: owner ?? null,
+    object_name: schedule.objectName ?? null,
+    object_id: schedule.objectID ?? null,
+    queue_partition_key: schedule.queuePartitionKey ?? null,
   };
 }
 
@@ -767,6 +802,9 @@ function mapWorkflowSchedule(row: workflow_schedules): WorkflowScheduleInternal 
     queueName: row.queue_name ?? null,
     applicationName: row.application_name ?? undefined,
     shardKey: (row as ShardKeyColumns).workflow_shard_key ?? undefined,
+    objectName: row.object_name ?? undefined,
+    objectID: row.object_id ?? undefined,
+    queuePartitionKey: row.queue_partition_key ?? undefined,
   };
 }
 
@@ -810,6 +848,8 @@ function mapWorkflowStatus(row: workflow_status): WorkflowStatusInternal {
     debounceDeadlineEpochMS: row.debounce_deadline_epoch_ms ? Number(row.debounce_deadline_epoch_ms) : undefined,
     isDebounced: row.is_debounced ?? false,
     applicationName: row.application_name ?? undefined,
+    objectName: row.object_name ?? undefined,
+    objectID: row.object_id ?? undefined,
     // Read back only from a sharded system database, whose rows carry them.
     shardKey: (row as ShardKeyColumns).shard_key ?? undefined,
     parentShardKey: (row as ShardKeyColumns).parent_shard_key ?? undefined,
@@ -1900,6 +1940,12 @@ export class SystemDatabase {
     } else if ((resRow.config_name || '') !== (initStatus.workflowConfigName || '')) {
       const msg = `Workflow already exists with a different class configuration: ${resRow.config_name}, but the provided class configuration is: ${initStatus.workflowConfigName}`;
       throw new DBOSConflictingWorkflowError(initStatus.workflowUUID, msg);
+    } else if (
+      (resRow.object_name ?? undefined) !== initStatus.objectName ||
+      (resRow.object_id ?? undefined) !== initStatus.objectID
+    ) {
+      const msg = `Workflow already exists on durable object ${resRow.object_name}/${resRow.object_id}, but the provided object is: ${initStatus.objectName}/${initStatus.objectID}`;
+      throw new DBOSConflictingWorkflowError(initStatus.workflowUUID, msg);
     } else if ((resRow.queue_name ?? undefined) !== (initStatus.queueName ?? undefined)) {
       // This is a warning because a different queue name is not necessarily an error.
       this.logger.warn(
@@ -2123,6 +2169,8 @@ export class SystemDatabase {
       'attributes',
       'schedule_name',
       'application_name',
+      'object_name',
+      'object_id',
     ];
     // Chunk to stay well under the bind-parameter limit.
     const chunkSize = 500;
@@ -2166,6 +2214,8 @@ export class SystemDatabase {
           status.attributes ? JSON.stringify(status.attributes) : null,
           status.scheduleName ?? null,
           status.applicationName ?? null,
+          status.objectName ?? null,
+          status.objectID ?? null,
         ];
       });
       const returned = await this.insertRows<{ workflow_uuid: string }>(
@@ -2976,6 +3026,10 @@ export class SystemDatabase {
       params.deduplicationID,
       StatusString.DELAYED,
       params.applicationName ?? null,
+      params.queuePartitionKey ?? null,
+      params.workflowConfigName || null,
+      params.objectName ?? null,
+      params.objectID ?? null,
     ];
     // Never extend a workflow the target application doesn't own; falls through to the holder below.
     const ownScope = this.appNameFilter('application_name', params.applicationName, updateParams);
@@ -2993,6 +3047,8 @@ export class SystemDatabase {
        WHERE name = $3 AND class_name IS NOT DISTINCT FROM $4
          AND queue_name = $5 AND deduplication_id = $6
          AND status = $7 AND is_debounced = TRUE
+         AND queue_partition_key IS NOT DISTINCT FROM $9 AND config_name IS NOT DISTINCT FROM $10
+         AND object_name IS NOT DISTINCT FROM $11 AND object_id IS NOT DISTINCT FROM $12
          AND ${ownScope}
        RETURNING workflow_uuid`,
       updateParams,
@@ -3016,7 +3072,8 @@ export class SystemDatabase {
     // No application filter, so a holder that blocked the update above is reportable.
     const holderParams: unknown[] = [params.queueName, params.deduplicationID];
     const holder = await client.query<workflow_status>(
-      `SELECT workflow_uuid, is_debounced, name, class_name, application_name
+      `SELECT workflow_uuid, is_debounced, name, class_name, application_name,
+              queue_partition_key, config_name, object_name, object_id
        FROM "${this.schemaName}".workflow_status
        WHERE ${this.scoped(undefined, holderParams)} AND queue_name = $1 AND deduplication_id = $2`,
       holderParams,
@@ -3038,6 +3095,11 @@ export class SystemDatabase {
       holderWorkflowName: holder.rows[0].name,
       holderWorkflowClassName: holder.rows[0].class_name ?? null,
       holderApplicationName: holder.rows[0].application_name ?? null,
+      holderIdentityMatches:
+        (holder.rows[0].queue_partition_key ?? null) === (params.queuePartitionKey ?? null) &&
+        (holder.rows[0].config_name ?? null) === (params.workflowConfigName || null) &&
+        (holder.rows[0].object_name ?? null) === (params.objectName ?? null) &&
+        (holder.rows[0].object_id ?? null) === (params.objectID ?? null),
     };
   }
 
@@ -3393,7 +3455,7 @@ export class SystemDatabase {
                 ws.authenticated_user, ws.authenticated_roles, ws.assumed_role,
                 COALESCE(wi.inputs, ws.inputs) AS inputs, ws.serialization,
                 ws.application_version, ws.attributes, ws.application_name,
-                ws.queue_name, ws.queue_partition_key, ws.priority
+                ws.queue_name, ws.queue_partition_key, ws.priority, ws.object_name, ws.object_id
          FROM "${this.schemaName}".workflow_status ws
          LEFT JOIN "${this.schemaName}".workflow_input wi ON ${this.wfJoin('ws', 'wi')}
          WHERE ${this.wfIn('ws', originalWorkflowIDs, statusParams)}`,
@@ -3427,6 +3489,8 @@ export class SystemDatabase {
         'attributes',
         'application_name',
         'priority',
+        'object_name',
+        'object_id',
       ];
       if (options.timeoutMS !== undefined) {
         insertCols.push('workflow_timeout_ms');
@@ -3469,6 +3533,8 @@ export class SystemDatabase {
             ws.attributes ? JSON.stringify(ws.attributes) : null,
             forkOwners.get(forkID) ?? null,
             ws.priority ?? 0,
+            ws.object_name ?? null,
+            ws.object_id ?? null,
             ...(options.timeoutMS !== undefined ? [options.timeoutMS] : []),
           ];
         }),
@@ -5521,6 +5587,8 @@ export class SystemDatabase {
       'debounce_deadline_epoch_ms',
       'is_debounced',
       'application_name',
+      'object_name',
+      'object_id',
     ];
 
     input.loadInput = input.loadInput ?? true;
@@ -5584,6 +5652,14 @@ export class SystemDatabase {
     addFilter('name', input.workflowName);
     addFilter('queue_name', input.queueName);
     addFilter('schedule_name', input.scheduleName);
+    // An empty list counts as unset, and an object ID only names an object together with its type.
+    const objectName = Array.isArray(input.objectName) && input.objectName.length === 0 ? undefined : input.objectName;
+    const objectID = Array.isArray(input.objectID) && input.objectID.length === 0 ? undefined : input.objectID;
+    if (objectID && !objectName) {
+      throw new DBOSError('Filtering workflows by objectID requires objectName');
+    }
+    addFilter('object_name', objectName);
+    addFilter('object_id', objectID);
 
     // A workflow ID is a global address, so an ID-keyed read is an identity read: it takes an
     // explicit filter but is never defaulted to this one. Otherwise unset scopes to this
@@ -5736,8 +5812,26 @@ export class SystemDatabase {
 
   // ==================== Scheduling ====================
 
+  /** A schedule's queue and partition key must agree: a key needs a queue, and a partitioned queue needs a key. */
+  async #checkSchedulePartition(
+    name: string,
+    queueName: string | null | undefined,
+    partitionKey: string | null | undefined,
+    client?: PoolClient,
+  ): Promise<void> {
+    if (partitionKey && !queueName) {
+      throw new DBOSError(`Schedule '${name}' sets a queuePartitionKey, which requires a queueName`);
+    }
+    if (!partitionKey && queueName && (await this.getQueue(queueName, client))?.partitionQueue) {
+      throw new DBOSError(
+        `Schedule '${name}' runs on partitioned queue '${queueName}', so it needs a queuePartitionKey`,
+      );
+    }
+  }
+
   async createSchedule(schedule: WorkflowScheduleInternal, client?: PoolClient): Promise<void> {
     const q = client ?? this.pool;
+    await this.#checkSchedulePartition(schedule.scheduleName, schedule.queueName, schedule.queuePartitionKey, client);
     const owner = await this.#resolveRowOwner(
       q,
       'workflow_schedules',
@@ -5866,6 +5960,13 @@ export class SystemDatabase {
 
   async updateSchedule(name: string, updates: WorkflowScheduleUpdate, client?: PoolClient): Promise<void> {
     const q = client ?? this.pool;
+    if ('queueName' in updates) {
+      // A new queue must still agree with the schedule's partition key.
+      const existing = await this.getSchedule(name, client);
+      if (existing) {
+        await this.#checkSchedulePartition(name, updates.queueName, existing.queuePartitionKey, client);
+      }
+    }
 
     // Only update the definition fields the caller provided, leaving runtime state (schedule_id, status, last_fired_at) untouched.
     const columns: [keyof WorkflowScheduleUpdate, string][] = [
@@ -5924,6 +6025,7 @@ export class SystemDatabase {
       // Sorted, so concurrent writers lock schedule rows in one order.
       const sorted = [...schedules].sort((a, b) => compareCodeUnits(a.scheduleName, b.scheduleName));
       for (const sched of sorted) {
+        await this.#checkSchedulePartition(sched.scheduleName, sched.queueName, sched.queuePartitionKey, client);
         const owner = await this.#resolveRowOwner(
           client,
           'workflow_schedules',
@@ -5954,6 +6056,9 @@ export class SystemDatabase {
              automatic_backfill = EXCLUDED.automatic_backfill,
              cron_timezone = EXCLUDED.cron_timezone,
              queue_name = EXCLUDED.queue_name,
+             object_name = EXCLUDED.object_name,
+             object_id = EXCLUDED.object_id,
+             queue_partition_key = EXCLUDED.queue_partition_key,
              -- Claim only an unclaimed row, so a registration landing between the check above and this write keeps the name it took.
              application_name = COALESCE("${this.schemaName}".workflow_schedules.application_name, EXCLUDED.application_name)`,
           Object.values(values),
@@ -6103,9 +6208,9 @@ export class SystemDatabase {
 
   // ==================== Queues ====================
 
-  async getQueue(name: string): Promise<QueueRecord | null> {
+  async getQueue(name: string, client?: PoolClient): Promise<QueueRecord | null> {
     const params: unknown[] = [name];
-    const { rows } = await this.pool.query<queues>(
+    const { rows } = await (client ?? this.pool).query<queues>(
       `SELECT ${QUEUE_COLUMNS}
          FROM "${this.schemaName}".queues
         WHERE ${this.global(undefined, params)} AND name = $1`,
@@ -6345,7 +6450,7 @@ export class SystemDatabase {
 
     // Never a merge: queue, schedule, and version names are globally unique whatever their owner, so this cannot collide.
     const client = await this.connect();
-    let queues: number, schedules: number, versions: number, inFlight: number;
+    let queues: number, schedules: number, versions: number, inFlight: number, objectState: number;
     try {
       await client.query('BEGIN');
       const move = async (table: string, statuses?: string[]): Promise<number> => {
@@ -6374,6 +6479,16 @@ export class SystemDatabase {
         StatusString.DELAYED,
         StatusString.SUSPENDED,
       ]);
+      // State is keyed by its owner's name; unclaimed rows hold none, so only a named application's state moves.
+      objectState =
+        oldName === undefined
+          ? 0
+          : ((
+              await client.query(
+                `UPDATE "${this.schemaName}".durable_object_state SET application_name = $1 WHERE application_name = $2`,
+                [newName, oldName],
+              )
+            ).rowCount ?? 0);
       await client.query('COMMIT');
     } catch (e) {
       await client.query('ROLLBACK');
@@ -6400,7 +6515,105 @@ export class SystemDatabase {
       adoptUnclaimedRows,
     );
 
-    return { queues, schedules, versions, workflows: inFlight + terminal, steps };
+    return { queues, schedules, versions, workflows: inFlight + terminal, steps, objectState };
+  }
+
+  #objectStateOwner(): string {
+    // Only a launched DBOS touches object state, and every DBOS application has a name.
+    if (!this.appName) throw new DBOSError('Durable object state requires an application name');
+    return this.appName;
+  }
+
+  /** The stored values under `keys`, read in one statement; unset keys are omitted. */
+  async getObjectState(
+    objectName: string,
+    objectID: string,
+    keys: string[],
+    client?: PoolClient,
+  ): Promise<ObjectStateRow[]> {
+    if (keys.length === 0) return [];
+    const read = async (q: Pool | PoolClient) =>
+      (
+        await q.query<ObjectStateRow>(
+          `SELECT key, value, serialization FROM "${this.schemaName}".durable_object_state
+           WHERE application_name = $1 AND object_name = $2 AND object_id = $3 AND key = ANY($4)`,
+          [this.#objectStateOwner(), objectName, objectID, keys],
+        )
+      ).rows;
+    return client ? await read(client) : await this.withDbRetry(() => read(this.pool));
+  }
+
+  /** The keys set on one durable object, sorted here so the order doesn't depend on the database's collation. */
+  async getObjectStateKeys(objectName: string, objectID: string, client?: PoolClient): Promise<string[]> {
+    const read = async (q: Pool | PoolClient) =>
+      (
+        await q.query<{ key: string }>(
+          `SELECT key FROM "${this.schemaName}".durable_object_state
+           WHERE application_name = $1 AND object_name = $2 AND object_id = $3`,
+          [this.#objectStateOwner(), objectName, objectID],
+        )
+      ).rows
+        .map((r) => r.key)
+        .sort();
+    return client ? await read(client) : await this.withDbRetry(() => read(this.pool));
+  }
+
+  /**
+   * Apply one write to a durable object's state: on `client` if given, joining its transaction, else in its own.
+   * `ownerWorkflowID` names the workflow whose step writes; its ownership is checked in the same transaction.
+   */
+  async writeObjectState(
+    objectName: string,
+    objectID: string,
+    write: ObjectStateWrite,
+    client?: PoolClient,
+    ownerWorkflowID?: string,
+  ): Promise<void> {
+    const owner = this.#objectStateOwner();
+    const apply = async (c: PoolClient) => {
+      const scope = [owner, objectName, objectID];
+      const where = 'application_name = $1 AND object_name = $2 AND object_id = $3';
+      if (write.clearAll) {
+        await c.query(`DELETE FROM "${this.schemaName}".durable_object_state WHERE ${where}`, scope);
+      }
+      if (write.clearKeys && write.clearKeys.length > 0) {
+        await c.query(`DELETE FROM "${this.schemaName}".durable_object_state WHERE ${where} AND key = ANY($4)`, [
+          ...scope,
+          write.clearKeys,
+        ]);
+      }
+      if (write.values && write.values.length > 0) {
+        // In key order, so concurrent writers lock rows in one order instead of deadlocking.
+        const rows = [...write.values].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        const params: unknown[] = [];
+        const now = Date.now();
+        const tuples = rows.map(
+          (r) =>
+            `($${params.push(owner)}, $${params.push(objectName)}, $${params.push(objectID)}, $${params.push(r.key)}, $${params.push(r.value)}, $${params.push(r.serialization)}, $${params.push(now)})`,
+        );
+        await c.query(
+          `INSERT INTO "${this.schemaName}".durable_object_state
+             (application_name, object_name, object_id, key, value, serialization, updated_at)
+           VALUES ${tuples.join(', ')}
+           ON CONFLICT (application_name, object_name, object_id, key) DO UPDATE SET
+             value = EXCLUDED.value, serialization = EXCLUDED.serialization, updated_at = EXCLUDED.updated_at`,
+          params,
+        );
+      }
+      if (ownerWorkflowID !== undefined) {
+        const ownerXid = currentOwnerXid(ownerWorkflowID);
+        if (ownerXid !== undefined) await this.checkOwner(c, ownerWorkflowID, ownerXid);
+      }
+    };
+    if (client) return await apply(client);
+    await this.withDbRetry(async () => {
+      const c = await this.connect();
+      try {
+        await this.inTransaction(c, () => apply(c));
+      } finally {
+        c.release();
+      }
+    });
   }
 
   // ==================== Internal ====================
@@ -6444,6 +6657,8 @@ export class SystemDatabase {
       debounce_deadline_epoch_ms: initStatus.debounceDeadlineEpochMS ?? null,
       is_debounced: initStatus.isDebounced ?? false,
       application_name: initStatus.applicationName ?? null,
+      object_name: initStatus.objectName ?? null,
+      object_id: initStatus.objectID ?? null,
       // A direct start runs at once, so its creator token also owns the execution.
       owner_xid: initStatus.status === StatusString.PENDING ? creatorXid : null,
     };
@@ -6461,7 +6676,7 @@ export class SystemDatabase {
         ON CONFLICT (${this.keyConflict('workflow_uuid')})
           -- A no-op update, so an existing row comes back unchanged for the caller to inspect.
           DO UPDATE SET creator_xid = workflow_status.creator_xid
-          RETURNING status, name, class_name, config_name, queue_name, executor_id, creator_xid, serialization`,
+          RETURNING status, name, class_name, config_name, queue_name, executor_id, creator_xid, serialization, object_name, object_id`,
         Object.values(values),
       );
       if (rows.length === 0) {

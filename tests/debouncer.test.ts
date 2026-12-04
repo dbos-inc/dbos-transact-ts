@@ -654,7 +654,7 @@ describeUnlessSharded('debouncer-tests', () => {
   }, 60000);
 
   test('test-debounce-rejects-caller-dedup-and-delay', async () => {
-    // A debounce owns the workflow's deduplication ID and delay, and priority/partition keys cannot apply to a debounced enqueue, so a caller that sets any of them must fail loudly rather than have it silently ignored or break later.
+    // A debounce owns the workflow's deduplication ID and delay, and priority cannot apply to a debounced enqueue, so a caller that sets any of them must fail loudly rather than have it silently ignored or break later.
 
     // Local: a caller-set deduplicationID is rejected.
     let debouncer = new Debouncer({
@@ -671,13 +671,6 @@ describeUnlessSharded('debouncer-tests', () => {
     debouncer = new Debouncer({ workflow, startWorkflowParams: { enqueueOptions: { priority: 1 } } });
     await expect(debouncer.debounce('k', 1000, 1)).rejects.toThrow('priority');
 
-    // Local: a caller-set partition key is rejected.
-    debouncer = new Debouncer({
-      workflow,
-      startWorkflowParams: { enqueueOptions: { queuePartitionKey: 'caller-partition' } },
-    });
-    await expect(debouncer.debounce('k', 1000, 1)).rejects.toThrow('partition key');
-
     // Local: a caller-set applicationName is rejected; only the debouncer's own option names the target.
     debouncer = new Debouncer({
       workflow,
@@ -690,7 +683,7 @@ describeUnlessSharded('debouncer-tests', () => {
 
     const client = await DBOSClient.create({ systemDatabaseUrl: config.systemDatabaseUrl! });
     try {
-      // Client: the same four options are rejected.
+      // Client: the same three options are rejected.
       const dedupClient = new DebouncerClient(client, {
         workflowName: 'debouncerWorkflow',
         startWorkflowParams: { enqueueOptions: { deduplicationID: 'caller-dedup' } },
@@ -708,12 +701,6 @@ describeUnlessSharded('debouncer-tests', () => {
         startWorkflowParams: { enqueueOptions: { priority: 1 } },
       });
       await expect(priorityClient.debounce('k', 1000, 1)).rejects.toThrow('priority');
-
-      const partitionClient = new DebouncerClient(client, {
-        workflowName: 'debouncerWorkflow',
-        startWorkflowParams: { enqueueOptions: { queuePartitionKey: 'caller-partition' } },
-      });
-      await expect(partitionClient.debounce('k', 1000, 1)).rejects.toThrow('partition key');
     } finally {
       await client.destroy();
     }
