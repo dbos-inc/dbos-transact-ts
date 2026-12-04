@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { DBOS, DBOSClient, Debouncer } from '../src';
-import { DBOSConfig } from '../src/dbos-executor';
-import { DBOSError, DBOSNonExistentWorkflowError } from '../src/error';
+import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
+import { DBOSError, DBOSNonExistentWorkflowError, DBOSNonExistentWorkflowsError } from '../src/error';
 import {
   generateDBOSTestConfig,
   setUpDBOSTestSysDb,
@@ -511,6 +511,108 @@ describe('workflow-attributes', () => {
     } finally {
       await client.destroy();
     }
+  });
+
+  // The internal batch Attribute Update, which Enterprise's attribute handler calls.
+  const updateAttributes = (workflowIDs: string[], set: Record<string, unknown>, remove: string[]) =>
+    DBOSExecutor.globalInstance!.systemDatabase.updateWorkflowAttributes(workflowIDs, set, true, remove);
+
+  const completedWorkflow = async (attributes?: Record<string, unknown>): Promise<string> => {
+    const handle = await DBOS.startWorkflow(noopWorkflow, { workflowAttributes: attributes })();
+    await handle.getResult();
+    return handle.workflowID;
+  };
+
+  test('a batch update sets and removes keys', async () => {
+    const first = await completedWorkflow({ customer: 'acme', stale: 1, nested: { old: 1 }, 'dbos.reserved': 'kept' });
+    const second = await completedWorkflow({ stale: 2, region: 'eu' });
+    const untouched = await completedWorkflow();
+
+    // A duplicate ID counts once, and removing a key a workflow lacks is no error.
+    await updateAttributes([first, second, first], { nested: { new: 2 }, nullable: null }, ['stale', 'absent']);
+    expect(await attributesOf(first)).toEqual({
+      customer: 'acme',
+      nested: { new: 2 },
+      nullable: null,
+      'dbos.reserved': 'kept',
+    });
+    expect(await attributesOf(second)).toEqual({ region: 'eu', nested: { new: 2 }, nullable: null });
+    expect(await attributesOf(untouched)).toBeUndefined();
+
+    await updateAttributes([second], {}, ['region', 'nested', 'nullable']);
+    expect(await attributesOf(second)).toEqual({});
+  });
+
+  test('a batch update removes keys that need escaping in an array literal', async () => {
+    const keys = ['a"b', 'a\\b', '', 'a,b', '{a}', 'a b', 'NULL', "a'b", 'é', '😀', 'a\nb'];
+    const wfid = await completedWorkflow({ keep: true, ...Object.fromEntries(keys.map((key) => [key, 1])) });
+    await updateAttributes([wfid], {}, keys);
+    expect(await attributesOf(wfid)).toEqual({ keep: true });
+  });
+
+  // The API can't store non-object attributes, so these are written directly.
+  testUnlessSharded('a batch update treats non-object attributes as empty', async () => {
+    const wfid = await completedWorkflow();
+    for (const stored of [null, 'null', '[1, 2]', '"text"', '3', 'true']) {
+      await DBOSExecutor.globalInstance!.systemDatabase.pool.query(
+        `UPDATE dbos.workflow_status SET attributes = $1::jsonb WHERE workflow_uuid = $2`,
+        [stored, wfid],
+      );
+      await updateAttributes([wfid], { a: 1 }, ['b']);
+      expect(await attributesOf(wfid)).toEqual({ a: 1 });
+    }
+  });
+
+  test('the attribute list filter matches what a batch update wrote', async () => {
+    const ids = [
+      await completedWorkflow({ stale: true }),
+      await completedWorkflow({ stale: true }),
+      await completedWorkflow({ stale: true }),
+    ];
+    await updateAttributes(ids.slice(0, 2), { ticket: 'INC-412' }, ['stale']);
+    expect(await matchedIds({ workflowIDs: ids, attributes: { ticket: 'INC-412' } })).toEqual(new Set(ids.slice(0, 2)));
+    expect(await matchedIds({ workflowIDs: ids, attributes: { stale: true } })).toEqual(new Set([ids[2]]));
+  });
+
+  test('concurrent batch updates keep every change', async () => {
+    const old = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`old${i}`, i]));
+    const ids = [await completedWorkflow(old), await completedWorkflow(old)];
+
+    await Promise.all(Array.from({ length: 8 }, (_, i) => updateAttributes(ids, { [`new${i}`]: i }, [`old${i}`])));
+
+    const expected = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`new${i}`, i]));
+    for (const wfid of ids) {
+      expect(await attributesOf(wfid)).toEqual(expected);
+    }
+  });
+
+  test('a batch update refuses a key both set and removed, and removal without merge', async () => {
+    const wfid = await completedWorkflow({ customer: 'acme' });
+
+    await expect(updateAttributes([wfid], { customer: 'bigco', tier: 1 }, ['customer'])).rejects.toThrow(
+      /both set and removed: customer/,
+    );
+    await expect(
+      DBOSExecutor.globalInstance!.systemDatabase.updateWorkflowAttributes([wfid], {}, false, ['customer']),
+    ).rejects.toThrow(/requires merge/);
+    expect(await attributesOf(wfid)).toEqual({ customer: 'acme' });
+
+    // Only the set map's own keys conflict, not inherited ones.
+    await updateAttributes([wfid], { tier: 1 }, ['constructor', 'toString']);
+    expect(await attributesOf(wfid)).toEqual({ customer: 'acme', tier: 1 });
+  });
+
+  test('a batch update refuses missing workflows and writes nothing', async () => {
+    const existing = await completedWorkflow({ customer: 'acme' });
+    // An ID may hold the separator the message joins IDs with.
+    const missing = [`missing, ${randomUUID()}`, randomUUID()];
+
+    const refused: unknown = await updateAttributes([missing[0], existing, missing[1], missing[0]], { tier: 1 }, [
+      'customer',
+    ]).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(DBOSNonExistentWorkflowsError);
+    expect((refused as DBOSNonExistentWorkflowsError).missingWorkflowIDs).toEqual(missing);
+    expect(await attributesOf(existing)).toEqual({ customer: 'acme' });
   });
 
   // Debouncing is not supported on a sharded system database.
