@@ -202,6 +202,8 @@ export async function* readStreamCore<T>(
   // Bound per call, never across a yield, which would leak into the consumer's context.
   const targetKey = [[workflowID, params.shardKey]] as const;
   const payload = bindShardKeys(targetKey, () => sysdb.waiter(workflowID, key));
+  // A workflow-level event such as cancellation carries no stream key, so readers also wait on the workflow's own waiter key.
+  const workflowPayload = bindShardKeys(targetKey, () => sysdb.waiter(workflowID, ''));
   let finalRead = false;
 
   try {
@@ -233,6 +235,7 @@ export async function* readStreamCore<T>(
           resolveNotification = resolve;
         });
         const cbr = sysdb.streamsMap.registerCallback(payload, resolveNotification!);
+        const wcbr = sysdb.streamsMap.registerCallback(workflowPayload, resolveNotification!);
         try {
           // One round trip for both the value and the workflow's status.
           const read = await bindShardKeys(targetKey, () => sysdb.readStreamValue(workflowID, key, offset));
@@ -268,6 +271,7 @@ export async function* readStreamCore<T>(
           }
         } finally {
           sysdb.streamsMap.deregisterCallback(cbr);
+          sysdb.streamsMap.deregisterCallback(wcbr);
         }
       }
 
