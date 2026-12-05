@@ -210,6 +210,44 @@ class ConductorClientHandle<R> implements WorkflowHandle<R> {
   }
 }
 
+interface ClientDatabaseOptions {
+  systemDatabaseUrl: string;
+  systemDatabasePool?: Pool;
+  serializer?: DBOSSerializer;
+  systemDatabaseSchemaName?: string;
+  systemDatabasePoolSize?: number;
+  systemDatabasePollingConcurrency?: number;
+  logger?: DLogger;
+  applicationName?: string;
+  observabilityQueryTimeoutMs?: number;
+  systemDatabaseIdleTransactionTimeoutMs?: number;
+  sharding?: boolean;
+  externalStores?: ExternalStore[];
+  workflowArchive?: WorkflowArchive;
+  conductorKey?: undefined;
+  conductorURL?: undefined;
+  lazy?: undefined;
+}
+
+interface ClientConductorOptions {
+  conductorKey: string;
+  applicationName: string;
+  conductorURL?: string;
+  lazy?: boolean;
+  serializer?: DBOSSerializer;
+  logger?: DLogger;
+  systemDatabaseUrl?: undefined;
+  systemDatabasePool?: undefined;
+  systemDatabaseSchemaName?: undefined;
+  systemDatabasePoolSize?: undefined;
+  systemDatabasePollingConcurrency?: undefined;
+  observabilityQueryTimeoutMs?: undefined;
+  systemDatabaseIdleTransactionTimeoutMs?: undefined;
+  sharding?: undefined;
+  externalStores?: undefined;
+  workflowArchive?: undefined;
+}
+
 /**
  * DBOSClient is the main entry point for interacting with the DBOS system.
  */
@@ -283,25 +321,10 @@ export class DBOSClient {
     conductorKey,
     conductorURL,
     lazy,
-  }: {
-    systemDatabaseUrl?: string;
-    systemDatabasePool?: Pool;
-    serializer?: DBOSSerializer;
-    systemDatabaseSchemaName?: string;
-    systemDatabasePoolSize?: number;
-    systemDatabasePollingConcurrency?: number;
-    logger?: DLogger;
-    applicationName?: string;
-    observabilityQueryTimeoutMs?: number;
-    systemDatabaseIdleTransactionTimeoutMs?: number;
-    sharding?: boolean;
-    externalStores?: ExternalStore[];
-    workflowArchive?: WorkflowArchive;
-    conductorKey?: string;
-    conductorURL?: string;
-    lazy?: boolean;
-  }): Promise<DBOSClient> {
+  }: ClientDatabaseOptions | ClientConductorOptions): Promise<DBOSClient> {
     const clientLogger = new GlobalLogger(undefined, logger ? { logger } : undefined);
+    // The checks below repeat the options' types, for callers that are not type-checked.
+    const storeCount = externalStores?.length ?? 0;
     if (conductorKey !== undefined || conductorURL !== undefined) {
       if (systemDatabaseUrl !== undefined || systemDatabasePool !== undefined) {
         throw new DBOSError('A DBOSClient takes either a conductorKey or a system database, not both.');
@@ -311,7 +334,7 @@ export class DBOSClient {
           'A DBOSClient connecting through Conductor requires a conductorKey and an applicationName.',
         );
       }
-      if (sharding || (externalStores?.length ?? 0) > 0 || workflowArchive !== undefined) {
+      if (sharding || storeCount > 0 || workflowArchive !== undefined) {
         throw new DBOSError('sharding, externalStores and workflowArchive are not supported with a conductorKey.');
       }
       const ConductorClient = enterprise.load(enterprise.CONDUCTOR_CLIENT).ConductorClient;

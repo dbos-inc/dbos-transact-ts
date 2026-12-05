@@ -119,19 +119,28 @@ describe('enterprise-loader', () => {
     }
   });
 
+  // Each of these fails to compile, and is refused again at run time for callers that are not type-checked.
   test('a conductorKey client is refused with a system database, or without its application', async () => {
     const load = jest.spyOn(enterprise, 'load');
     await expect(
+      // @ts-expect-error a client takes a conductorKey or a system database
       DBOSClient.create({ conductorKey: 'k', applicationName: 'a', systemDatabaseUrl: 'postgresql://localhost/x' }),
     ).rejects.toThrow('A DBOSClient takes either a conductorKey or a system database, not both.');
+    // @ts-expect-error a conductorURL requires a conductorKey
     await expect(DBOSClient.create({ conductorURL: 'ws://mine', applicationName: 'a' })).rejects.toThrow(
       'requires a conductorKey and an applicationName',
     );
+    // @ts-expect-error a conductorKey requires an applicationName
     await expect(DBOSClient.create({ conductorKey: 'k' })).rejects.toThrow(
       'requires a conductorKey and an applicationName',
     );
+    // @ts-expect-error a conductorKey excludes sharding
     await expect(DBOSClient.create({ conductorKey: 'k', applicationName: 'a', sharding: true })).rejects.toThrow(
       'sharding, externalStores and workflowArchive are not supported with a conductorKey.',
+    );
+    // @ts-expect-error a client requires a systemDatabaseUrl or a conductorKey
+    await expect(DBOSClient.create({ applicationName: 'a' })).rejects.toThrow(
+      'A DBOSClient requires a systemDatabaseUrl, or a conductorKey and an applicationName.',
     );
     // Refused before the package is loaded.
     expect(load).not.toHaveBeenCalled();
