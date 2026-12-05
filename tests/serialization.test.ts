@@ -593,6 +593,17 @@ describe('portable-serialization-tests', () => {
       expect(steps).toHaveLength(1);
       expect(steps![0].error).toBeInstanceOf(PortableWorkflowError);
       expect((steps![0].error as PortableWorkflowError).message).toBe('Step failed!');
+
+      // A portable value that is not an error's record is listed as its stored text.
+      for (const stored of [JSON.stringify('Step failed!'), JSON.stringify({ detail: 'Step failed!' }), 'null']) {
+        await systemDBClient.query(`UPDATE dbos.operation_outputs SET error = $1 WHERE workflow_uuid = $2`, [
+          stored,
+          handle.workflowID,
+        ]);
+        const listed = (await client.listWorkflowSteps(handle.workflowID))![0].error;
+        expect(listed).not.toBeInstanceOf(PortableWorkflowError);
+        expect(listed?.message).toBe(stored);
+      }
     } finally {
       await client.destroy();
     }
