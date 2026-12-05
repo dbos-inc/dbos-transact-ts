@@ -44,7 +44,7 @@ suite('confluent-kafka-receive-config', async () => {
 
   await test('enable.auto.offset.store is dropped, since the client owns offset storage', () => {
     const resolved = applyDBOSConsumerConfig(
-      { 'group.id': 'g', 'enable.auto.offset.store': true } as never,
+      { 'group.id': 'g', 'enable.auto.offset.store': true },
       250,
       GENERATED_GROUP,
     );
@@ -52,13 +52,10 @@ suite('confluent-kafka-receive-config', async () => {
   });
 
   await test('batchSize sets the client batch cap, which otherwise defaults to 32', () => {
-    assert.equal(
-      applyDBOSConsumerConfig({ 'group.id': 'g' } as never, 250, GENERATED_GROUP)['js.consumer.max.batch.size'],
-      250,
-    );
+    assert.equal(applyDBOSConsumerConfig({ 'group.id': 'g' }, 250, GENERATED_GROUP)['js.consumer.max.batch.size'], 250);
     // An explicit caller value wins.
     assert.equal(
-      applyDBOSConsumerConfig({ 'group.id': 'g', 'js.consumer.max.batch.size': 7 } as never, 250, GENERATED_GROUP)[
+      applyDBOSConsumerConfig({ 'group.id': 'g', 'js.consumer.max.batch.size': 7 }, 250, GENERATED_GROUP)[
         'js.consumer.max.batch.size'
       ],
       7,
@@ -66,10 +63,7 @@ suite('confluent-kafka-receive-config', async () => {
   });
 
   await test('auto.offset.reset defaults to earliest but the caller can override it', () => {
-    assert.equal(
-      applyDBOSConsumerConfig({ 'group.id': 'g' } as never, 250, GENERATED_GROUP)['auto.offset.reset'],
-      'earliest',
-    );
+    assert.equal(applyDBOSConsumerConfig({ 'group.id': 'g' }, 250, GENERATED_GROUP)['auto.offset.reset'], 'earliest');
     assert.equal(
       applyDBOSConsumerConfig({ 'group.id': 'g', 'auto.offset.reset': 'latest' } as never, 250, GENERATED_GROUP)[
         'auto.offset.reset'
@@ -79,7 +73,7 @@ suite('confluent-kafka-receive-config', async () => {
     // The kafkaJS spelling counts as the caller having chosen, since the client resolves it into
     // this very key: defaulting over it would silently replay the backlog it asked to skip.
     assert.equal(
-      applyDBOSConsumerConfig({ kafkaJS: { groupId: 'g', fromBeginning: false } } as never, 250, GENERATED_GROUP)[
+      applyDBOSConsumerConfig({ kafkaJS: { groupId: 'g', fromBeginning: false } }, 250, GENERATED_GROUP)[
         'auto.offset.reset'
       ],
       undefined,
@@ -92,10 +86,10 @@ suite('confluent-kafka-receive-config', async () => {
     const resolved = applyDBOSConsumerConfig({ 'auto.offset.reset': 'latest' } as never, 250, GENERATED_GROUP);
     assert.equal(resolved['group.id'], GENERATED_GROUP);
     // A caller's own group.id is never overwritten.
-    assert.equal(applyDBOSConsumerConfig({ 'group.id': 'mine' } as never, 250, GENERATED_GROUP)['group.id'], 'mine');
+    assert.equal(applyDBOSConsumerConfig({ 'group.id': 'mine' }, 250, GENERATED_GROUP)['group.id'], 'mine');
     // The kafkaJS-style spelling counts as the caller's too.
     assert.equal(
-      applyDBOSConsumerConfig({ kafkaJS: { groupId: 'via-kafkajs' } } as never, 250, GENERATED_GROUP)['group.id'],
+      applyDBOSConsumerConfig({ kafkaJS: { groupId: 'via-kafkajs' } }, 250, GENERATED_GROUP)['group.id'],
       'via-kafkajs',
     );
   });

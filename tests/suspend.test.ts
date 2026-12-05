@@ -346,10 +346,10 @@ describe('suspend-refused', () => {
     const pool = (DBOSExecutor.globalInstance!.systemDatabase as unknown as { pool: Pool }).pool;
     const query = pool.query.bind(pool) as (text: string, params: unknown[]) => Promise<unknown>;
     const captured: { text: string; params: unknown[] }[] = [];
-    const spy = jest.spyOn(pool, 'query').mockImplementation(((text: string, params: unknown[]) => {
+    const spy = jest.spyOn(pool, 'query').mockImplementation((text: string, params: unknown[]) => {
       if (typeof text === 'string' && text.includes('woken AS')) captured.push({ text, params });
       return query(text, params);
-    }) as never);
+    });
     const db = new Client({ connectionString: config.systemDatabaseUrl });
     await db.connect();
     try {

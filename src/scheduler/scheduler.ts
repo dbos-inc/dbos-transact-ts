@@ -17,6 +17,8 @@ export interface ScheduleOptions {
   automaticBackfill?: boolean;
   cronTimezone?: string;
   queueName?: string;
+  // Partition the schedule's runs are enqueued under; required on a partitioned queue.
+  queuePartitionKey?: string;
   // Shard key the schedule's workflows run under; required on a sharded system database.
   shardKey?: string;
 }
@@ -37,6 +39,11 @@ export interface WorkflowSchedule {
   applicationName?: string;
   // Shard key the schedule's workflows run under; undefined on an unsharded database.
   shardKey?: string;
+  // Durable object whose method the schedule runs; undefined otherwise.
+  objectName?: string;
+  objectID?: string;
+  // Partition the schedule's runs are enqueued under.
+  queuePartitionKey?: string;
 }
 
 export async function toWorkflowSchedule(
@@ -59,6 +66,9 @@ export async function toWorkflowSchedule(
     queueName: internal.queueName,
     applicationName: internal.applicationName,
     shardKey: internal.shardKey,
+    objectName: internal.objectName,
+    objectID: internal.objectID,
+    queuePartitionKey: internal.queuePartitionKey,
   };
 }
 
@@ -76,6 +86,9 @@ export function scheduleSignature(sched: WorkflowScheduleInternal): string {
     sched.cronTimezone ?? null,
     sched.queueName ?? null,
     sched.shardKey ?? null,
+    sched.objectName ?? null,
+    sched.objectID ?? null,
+    sched.queuePartitionKey ?? null,
   ]);
 }
 
@@ -107,6 +120,9 @@ export interface ScheduleDefinition {
   queueName?: string;
   applicationName?: string;
   shardKey?: string;
+  objectName?: string;
+  objectID?: string;
+  queuePartitionKey?: string;
 }
 
 export async function scheduleDefinition(
@@ -121,6 +137,9 @@ export async function scheduleDefinition(
     queueName: sched.queueName ?? undefined,
     applicationName: sched.applicationName,
     shardKey: sched.shardKey,
+    objectName: sched.objectName,
+    objectID: sched.objectID,
+    queuePartitionKey: sched.queuePartitionKey,
   };
 }
 
@@ -544,9 +563,11 @@ async function scheduledStatus(
     input: serparam.serializedValue,
     deduplicationID: undefined,
     priority: 0,
-    queuePartitionKey: undefined,
+    queuePartitionKey: definition.queuePartitionKey,
     serialization: serparam.serialization,
     scheduleName: definition.scheduleName,
+    objectName: definition.objectName,
+    objectID: definition.objectID,
     // Owned where possible: the internal queue's shared name cannot route an unclaimed row.
     applicationName: owner,
     shardKey: definition.shardKey,

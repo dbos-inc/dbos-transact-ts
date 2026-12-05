@@ -1,4 +1,5 @@
 import { ConfiguredInstance } from './decorators';
+import type { DurableObject } from './durable_object';
 import { registerSerializationRecipe } from './serialization';
 import {
   awaitRecordedResult,
@@ -61,7 +62,8 @@ export type WorkflowIDReusePolicy = 'return-existing' | 'reject';
 
 export interface WorkflowParams {
   workflowUUID?: string;
-  configuredInstance?: ConfiguredInstance | null;
+  // The object a method workflow runs on: a configured instance or a durable object ref.
+  target?: ConfiguredInstance | DurableObject | null;
   queueName?: string;
   executeWorkflow?: boolean; // If queueName is set, this will not be run unless executeWorkflow is true.
   timeoutMS?: number | null;
@@ -197,6 +199,10 @@ export interface WorkflowStatus {
   // The parent workflow's shard key; undefined on an unsharded database.
   readonly parentShardKey?: string;
 
+  // The durable object this workflow method runs on, if any.
+  readonly objectName?: string;
+  readonly objectID?: string;
+
   // INTERNAL
   // The number of times this workflow has been started.
   readonly recoveryAttempts?: number;
@@ -228,6 +234,8 @@ export interface GetWorkflowsInput {
   applicationName?: string | string[]; // Retrieve workflows owned by these applications, plus unclaimed ones. Unset retrieves this application's.
   shardKey?: string | string[]; // Retrieve workflows living under this shard key (or any of these keys). Requires a sharded system database.
   parentShardKey?: string | string[]; // Retrieve workflows whose parent lives under this shard key (or any of these keys). Requires a sharded system database.
+  objectName?: string | string[]; // Retrieve workflows run on durable objects of this type (or any of these types).
+  objectID?: string | string[]; // Retrieve workflows run on the durable object with this ID (or any of these IDs). Requires objectName.
   limit?: number; // Return up to this many workflows IDs. IDs are ordered by workflow creation time.
   offset?: number; // Skip this many workflows IDs. IDs are ordered by workflow creation time.
   sortDesc?: boolean; // Sort the workflows in descending order by creation time (default ascending order).

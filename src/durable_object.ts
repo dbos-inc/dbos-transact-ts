@@ -1,0 +1,274 @@
+import type { PoolClient } from 'pg';
+import { DBOS, runTransactionalInternalStep } from './dbos';
+import { DBOSExecutor } from './dbos-executor';
+import { ensureDBOSIsLaunched } from './decorators';
+import { DBOSError } from './error';
+import { deserializeValue, serializeValue } from './serialization';
+import type { StepConfig } from './step';
+import type { ObjectStateRow, ObjectStateWrite } from './system_database';
+import type { WorkflowConfig, WorkflowSerializationFormat } from './workflow';
+
+/** The registered identity of a durable object type. */
+export interface DurableObjectInfo {
+  readonly name: string;
+}
+
+// Types registered by DBOS.registerDurableObject or @DBOS.durableObject, by class and by name.
+const objectInfoByClass: Map<object, DurableObjectInfo> = new Map();
+const objectClassesByName: Map<string, DurableObjectClass> = new Map();
+
+// The identity ref() hands to the DurableObject constructor; consumed before any subclass code runs.
+let pendingIdentity: { objectName: string; objectID: string } | undefined;
+
+/** A concrete class extending DurableObject. */
+export type DurableObjectClass<T extends DurableObject = DurableObject> = (new () => T) &
+  Pick<typeof DurableObject, 'ref' | 'prototype'>;
+
+/** The names of a type's methods that return a promise. */
+export type AsyncMethodKeys<T> = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  [K in keyof T]: T[K] extends (...args: any[]) => Promise<unknown> ? K : never;
+}[keyof T];
+
+/** Registration of a durable object type: its name, and which of its methods are workflows and steps. */
+export interface DurableObjectConfig<T extends DurableObject> {
+  /** The type's name; required, and unique across durable objects and registered classes. */
+  name: string;
+  /** Methods to register as workflows, with their configuration. */
+  workflows?: { [K in AsyncMethodKeys<T>]?: WorkflowConfig };
+  /** Methods to register as steps, with their configuration. */
+  steps?: { [K in AsyncMethodKeys<T>]?: StepConfig & { name?: string } };
+}
+
+/** Options for writing durable object state. */
+export interface DurableObjectStateOptions {
+  /** How to serialize the values; the application's serializer if unset. */
+  serializationType?: WorkflowSerializationFormat;
+}
+
+// The prefix of the step names state operations record inside a workflow.
+const STATE_STEP = 'DBOS.objectState.';
+
+function checkKey(key: unknown): asserts key is string {
+  if (typeof key !== 'string' || key === '') {
+    throw new DBOSError('A durable object state key must be a non-empty string');
+  }
+}
+
+/**
+ * A durable object's key/value state. Each value is durable once its write returns, and the last write wins.
+ * Inside a workflow, every operation is a step, so reads replay their recorded values.
+ */
+export class DurableObjectState {
+  constructor(
+    readonly objectName: string,
+    readonly objectID: string,
+  ) {}
+
+  /** The value stored under `key`, or `defaultValue` (else undefined) if none is. */
+  get<T>(key: string): Promise<T | undefined>;
+  get<T>(key: string, defaultValue: T): Promise<T>;
+  async get<T>(key: string, defaultValue?: T): Promise<T | undefined> {
+    checkKey(key);
+    // Recorded as whether the key was set, so a replay tells an unset key from a stored null.
+    const found = await this.#read('get', async (client) => {
+      const entry = (await this.#readEntries([key], client)).find(([k]) => k === key);
+      return entry ? { present: true, value: entry[1] } : { present: false };
+    });
+    return found.present ? (found.value as T) : defaultValue;
+  }
+
+  /** The values stored under `keys`, read at one point in time; unset keys are omitted. */
+  async getMany(keys: string[]): Promise<Record<string, unknown>> {
+    if (typeof keys === 'string' || !Array.isArray(keys)) {
+      throw new DBOSError('getMany takes an array of keys, not a single key');
+    }
+    keys.forEach(checkKey);
+    const wanted = [...keys];
+    // Recorded as entries: a serialized object would drop a key such as __proto__ on replay.
+    const entries = await this.#read('getMany', (client) => this.#readEntries(wanted, client));
+    // fromEntries defines own properties, so a __proto__ key stays a key instead of setting the prototype.
+    return Object.fromEntries(entries);
+  }
+
+  /** The keys that are set, sorted. */
+  async keys(): Promise<string[]> {
+    return await this.#read('keys', (client) =>
+      getSystemDatabase().getObjectStateKeys(this.objectName, this.objectID, client),
+    );
+  }
+
+  /** Store `value` under `key`. */
+  async set<T>(key: string, value: T, options?: DurableObjectStateOptions): Promise<void> {
+    checkKey(key);
+    await this.#write('set', { [key]: value }, undefined, false, options?.serializationType);
+  }
+
+  /** Store every value in one transaction, so readers see all of them or none. */
+  async setMany(values: Record<string, unknown>, options?: DurableObjectStateOptions): Promise<void> {
+    if (values === null || typeof values !== 'object' || Array.isArray(values)) {
+      throw new DBOSError('setMany takes an object of keys and values');
+    }
+    Object.keys(values).forEach(checkKey);
+    await this.#write('setMany', { ...values }, undefined, false, options?.serializationType);
+  }
+
+  /** Remove the value stored under `key`, if any. */
+  async clear(key: string): Promise<void> {
+    checkKey(key);
+    await this.#write('clear', undefined, [key], false, undefined);
+  }
+
+  /** Remove every value of this object. */
+  async clearAll(): Promise<void> {
+    await this.#write('clearAll', undefined, undefined, true, undefined);
+  }
+
+  async #readEntries(keys: string[], client: PoolClient | undefined): Promise<[string, unknown][]> {
+    const rows = await getSystemDatabase().getObjectState(this.objectName, this.objectID, keys, client);
+    const serializer = DBOSExecutor.globalInstance!.serializer;
+    const entries: [string, unknown][] = [];
+    for (const row of rows) {
+      entries.push([row.key, await deserializeValue(row.value, row.serialization, serializer)]);
+    }
+    return entries;
+  }
+
+  #read<T>(op: string, read: (client: PoolClient | undefined) => Promise<T>): Promise<T> {
+    ensureDBOSIsLaunched('durable object state');
+    // In a workflow, the read and its checkpoint commit together; elsewhere it is a plain read.
+    return runTransactionalInternalStep(read, STATE_STEP + op);
+  }
+
+  async #write(
+    op: string,
+    values: Record<string, unknown> | undefined,
+    clearKeys: string[] | undefined,
+    clearAll: boolean,
+    serializationType: WorkflowSerializationFormat,
+  ): Promise<void> {
+    ensureDBOSIsLaunched('durable object state');
+    const serialize = async (): Promise<ObjectStateWrite> => {
+      const serializer = DBOSExecutor.globalInstance!.serializer;
+      const rows: ObjectStateRow[] = [];
+      for (const [key, value] of Object.entries(values ?? {})) {
+        const ser = await serializeValue(value, serializer, serializationType);
+        rows.push({ key, value: ser.serializedValue, serialization: ser.serialization });
+      }
+      return { values: rows, clearKeys, clearAll };
+    };
+    // A step's write checks, in its own transaction, that the step's workflow still owns it.
+    if (DBOS.isWithinWorkflow() && DBOS.isInStep()) {
+      const workflowID = DBOS.workflowID;
+      const write = await serialize();
+      await getSystemDatabase().writeObjectState(this.objectName, this.objectID, write, undefined, workflowID);
+      return;
+    }
+    // Values are serialized inside the step, so its ID is claimed before any await.
+    await runTransactionalInternalStep(async (client) => {
+      await getSystemDatabase().writeObjectState(this.objectName, this.objectID, await serialize(), client);
+      return undefined;
+    }, STATE_STEP + op);
+  }
+}
+
+function getSystemDatabase() {
+  return DBOSExecutor.globalInstance!.systemDatabase;
+}
+
+/**
+ * Base class for durable objects: register a subclass with `DBOS.registerDurableObject` or
+ * `@DBOS.durableObject(name)`, and get instances with `ref(objectID)`.
+ */
+export abstract class DurableObject {
+  // Recognized by the portable serializer, which refuses refs, without importing this module.
+  get [Symbol.for('dbos.durableObject')](): true {
+    return true;
+  }
+
+  readonly #objectName: string;
+  readonly #objectID: string;
+  #state: DurableObjectState | undefined;
+
+  constructor() {
+    const identity = pendingIdentity;
+    pendingIdentity = undefined;
+    if (identity === undefined) {
+      throw new DBOSError(
+        `${new.target.name} is a durable object and cannot be constructed directly; use ${new.target.name}.ref(objectID)`,
+      );
+    }
+    this.#objectName = identity.objectName;
+    this.#objectID = identity.objectID;
+  }
+
+  /** Return the instance of this durable object with the given ID; reads no database. */
+  static ref<T extends DurableObject>(this: new () => T, objectID: string): T {
+    const info = objectInfoByClass.get(this);
+    if (info === undefined) {
+      throw new DBOSError(
+        `${this.name} must be registered with DBOS.registerDurableObject or @DBOS.durableObject before it can be used`,
+      );
+    }
+    if (typeof objectID !== 'string' || objectID === '') {
+      throw new DBOSError('A durable object ID must be a non-empty string');
+    }
+    pendingIdentity = { objectName: info.name, objectID };
+    try {
+      return new this();
+    } finally {
+      pendingIdentity = undefined;
+    }
+  }
+
+  /** The name this durable object type was registered under. */
+  get objectName(): string {
+    return this.#objectName;
+  }
+
+  /** This object's ID. */
+  get objectID(): string {
+    return this.#objectID;
+  }
+
+  /** This object's key/value state. */
+  get state(): DurableObjectState {
+    this.#state ??= new DurableObjectState(this.#objectName, this.#objectID);
+    return this.#state;
+  }
+
+  /** Whether `other` refers to the same durable object: same type, name and ID. */
+  equals(other: unknown): boolean {
+    return (
+      other instanceof DurableObject &&
+      other.constructor === this.constructor &&
+      other.objectName === this.#objectName &&
+      other.objectID === this.#objectID
+    );
+  }
+}
+
+/** The durable object type registered for exactly this class, if any. */
+export function getDurableObjectInfo(cls: object): DurableObjectInfo | undefined {
+  return objectInfoByClass.get(cls);
+}
+
+/** The class registered under a durable object name, if any. */
+export function getDurableObjectClass(name: string): DurableObjectClass | undefined {
+  return objectClassesByName.get(name);
+}
+
+/** The names of every registered durable object type. */
+export function registeredDurableObjectNames(): string[] {
+  return [...objectClassesByName.keys()];
+}
+
+export function recordDurableObject(cls: DurableObjectClass, name: string): void {
+  objectInfoByClass.set(cls, { name });
+  objectClassesByName.set(name, cls);
+}
+
+export function clearDurableObjects(): void {
+  objectInfoByClass.clear();
+  objectClassesByName.clear();
+}

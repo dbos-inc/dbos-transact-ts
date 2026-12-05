@@ -106,7 +106,7 @@ export function runWithTrace<R>(span: DBOSSpan, func: () => Promise<R>): Promise
     return func();
   }
   const { context, trace } = require('@opentelemetry/api');
-  return context.with(trace.setSpan(context.active(), span as Span), func);
+  return context.with(trace.setSpan(context.active(), span), func);
 }
 
 export function getActiveSpan() {

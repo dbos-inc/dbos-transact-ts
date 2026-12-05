@@ -82,7 +82,23 @@ import {
   getClassRegistration,
   clearAllRegistrations,
   getRegisteredFunctionFullName,
+  ensureDBOSIsNotLaunched,
+  getClassAlias,
+  isClassNameInUse,
+  setClassAlias,
+  getOwnClassOperations,
+  getOwnClassOperationsByName,
+  findClassOperation,
 } from './decorators';
+import {
+  DurableObject,
+  DurableObjectClass,
+  DurableObjectConfig,
+  getDurableObjectClass,
+  getDurableObjectInfo,
+  recordDurableObject,
+  registeredDurableObjectNames,
+} from './durable_object';
 import { globalParams, INTERNAL_QUEUE_NAME, sleepConfig, sleepms } from './utils';
 import {
   DBOSJSON,
@@ -159,7 +175,7 @@ type InvokeFunctionsAsync<T> =
       }
     : never;
 
-type InvokeFunctionsAsyncInst<T> = T extends ConfiguredInstance
+type InvokeFunctionsAsyncInst<T> = T extends ConfiguredInstance | DurableObject
   ? {
       [P in keyof T]: T[P] extends PossiblyWFFunc
         ? (...args: Parameters<T[P]>) => Promise<WorkflowHandle<Awaited<ReturnType<T[P]>>>>
@@ -706,12 +722,44 @@ export class StepReservation {
     return await DBOSExecutor.globalInstance!.callStepFunctionAt<[], Return>(
       this.stepID,
       this.ctx,
-      func as unknown as TypedAsyncFunction<[], Return>,
+      func,
       name,
       config,
       null,
     );
   }
+}
+
+/** The workflow a schedule runs, and the durable object it runs on, if any. */
+function scheduleTarget(
+  workflowFn: ScheduledWorkflowFn,
+  object: DurableObject | undefined,
+): { workflowName: string; workflowClassName: string; objectName?: string; objectID?: string } {
+  const reg = getFunctionRegistration(workflowFn);
+  if (object !== undefined) {
+    if (!(object instanceof DurableObject)) {
+      throw new DBOSError('A schedule `object` must be a durable object ref obtained with ref(objectID)');
+    }
+    // The method must be one of this object type's workflows, registered on it or inherited.
+    if (!reg?.workflowConfig || findClassOperation(object.constructor, reg.name) !== reg) {
+      throw new DBOSError(
+        `Cannot schedule "${reg?.name ?? workflowFn.name}" on durable object '${object.objectName}': it is not a workflow method of that object`,
+      );
+    }
+    return { workflowName: reg.name, workflowClassName: '', objectName: object.objectName, objectID: object.objectID };
+  }
+  if (reg?.isDurableObjectMethod) {
+    throw new DBOSError(
+      `Cannot schedule durable object method "${reg.name}" without an object: pass the object to run it on as \`object\``,
+    );
+  }
+  if (reg?.isInstance) {
+    throw new DBOSError(
+      `Cannot schedule instance method "${reg.name}". Only static methods and free functions can be used in schedules.`,
+    );
+  }
+  const { className, name } = getRegisteredFunctionFullName(workflowFn);
+  return { workflowName: name, workflowClassName: className };
 }
 
 export class DBOS {
@@ -815,6 +863,13 @@ export class DBOS {
     }
 
     finalizeClassRegistrations();
+    DBOS.#refuseShadowedObjectWorkflows();
+    // Durable objects are not supported on a sharded system database yet.
+    if (internalConfig.sharding && registeredDurableObjectNames().length > 0) {
+      throw new DBOSError(
+        `Durable objects are not supported on a sharded system database: ${registeredDurableObjectNames().join(', ')}`,
+      );
+    }
 
     // Every enterprise feature requires Conductor to report the org entitled to it, and the package.
     let features = enterprise.enabledFeatures(config);
@@ -1900,11 +1955,11 @@ export class DBOS {
    *   or otherwise interact with the workflow.
    * The full syntax is:
    * `handle = await DBOS.startWorkflow(<target object>, <params>).<target method>(<args>);`
-   * @param target - Object (which must be a `ConfiguredInstance`) containing the instance method to invoke
+   * @param target - Object (which must be a `ConfiguredInstance` or a durable object ref) containing the instance method to invoke
    * @param params - `StartWorkflowParams` which may specify the ID, queue, or other parameters for starting the workflow
    * @returns - `WorkflowHandle` which can be used to interact with the workflow
    */
-  static startWorkflow<T extends ConfiguredInstance>(
+  static startWorkflow<T extends ConfiguredInstance | DurableObject>(
     target: T,
     params?: StartWorkflowParams,
   ): InvokeFunctionsAsyncInst<T>;
@@ -1919,14 +1974,19 @@ export class DBOS {
    */
   static startWorkflow<T extends object>(targetClass: T, params?: StartWorkflowParams): InvokeFunctionsAsync<T>;
   static startWorkflow(
-    target: UntypedAsyncFunction | ConfiguredInstance | object,
+    target: UntypedAsyncFunction | ConfiguredInstance | DurableObject | object,
     params?: StartWorkflowParams,
   ): unknown {
     ensureDBOSIsLaunched('workflows');
-    const instance = typeof target === 'function' ? null : (target as ConfiguredInstance);
-    if (instance && typeof instance !== 'function' && !(instance instanceof ConfiguredInstance)) {
+    const instance = typeof target === 'function' ? null : (target as ConfiguredInstance | DurableObject);
+    if (
+      instance &&
+      typeof instance !== 'function' &&
+      !(instance instanceof ConfiguredInstance) &&
+      !(instance instanceof DurableObject)
+    ) {
       throw new DBOSInvalidWorkflowTransitionError(
-        'Attempt to call `startWorkflow` on an object that is not a `ConfiguredInstance`',
+        'Attempt to call `startWorkflow` on an object that is not a `ConfiguredInstance` or a durable object ref',
       );
     }
 
@@ -2365,6 +2425,11 @@ export class DBOS {
   static className(name: string) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     function clsdec<T extends { new (...args: any[]): object }>(ctor: T) {
+      if (getDurableObjectInfo(ctor)) {
+        throw new DBOSConflictingRegistrationError(
+          `Durable object class ${ctor.name} cannot also be named with @DBOS.className; its object name is its only name`,
+        );
+      }
       const clsreg = getClassRegistration(ctor, true);
       if (clsreg.reg?.name && clsreg.reg.name !== name && clsreg.reg.name !== ctor.name) {
         throw new DBOSConflictingRegistrationError(
@@ -2374,6 +2439,154 @@ export class DBOS {
       clsreg.reg!.name = name;
     }
     return clsdec;
+  }
+
+  /**
+   * Register a class extending `DurableObject` as a durable object type named `config.name`.
+   *   Methods listed in `config.workflows` and `config.steps` become workflows and steps;
+   *   methods already decorated with `@DBOS.workflow` or `@DBOS.step` are picked up as they are.
+   *   Get instances with `Cls.ref(objectID)`. Must be called before `DBOS.launch()`.
+   * @param cls - The durable object class
+   * @param config - The type's name, and its workflow and step methods with their configuration
+   */
+  static registerDurableObject<T extends DurableObject>(
+    cls: DurableObjectClass<T>,
+    config: DurableObjectConfig<T>,
+  ): void {
+    DBOS.#registerDurableObject(cls, config);
+  }
+
+  /**
+   * Decorator registering a class extending `DurableObject` as a durable object type named `name`.
+   *   Equivalent to `DBOS.registerDurableObject(cls, { name })`; its methods use `@DBOS.workflow` and `@DBOS.step`.
+   * @param name - The durable object type's name
+   */
+  static durableObject(name: string) {
+    function clsdec<T extends DurableObjectClass>(ctor: T) {
+      DBOS.#registerDurableObject(ctor, { name });
+    }
+    return clsdec;
+  }
+
+  // Recovery finds a workflow by name from the object's class upward, so each inherited workflow must still resolve to itself.
+  static #refuseShadowedObjectWorkflows() {
+    for (const objectName of registeredDurableObjectNames()) {
+      const cls = getDurableObjectClass(objectName)!;
+      for (
+        let base = Object.getPrototypeOf(cls) as object;
+        base !== DurableObject;
+        base = Object.getPrototypeOf(base) as object
+      ) {
+        if (!getDurableObjectInfo(base)) continue;
+        for (const [opName, op] of getOwnClassOperationsByName(base)) {
+          if (op.workflowConfig && findClassOperation(cls, opName) !== op) {
+            throw new DBOSConflictingRegistrationError(
+              `Durable object ${objectName} shadows workflow ${(base as { name: string }).name}.${opName} with another registered ${opName}, and recovery could not tell them apart: rename one, or leave the override unregistered`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  static #registerDurableObject<T extends DurableObject>(cls: DurableObjectClass<T>, config: DurableObjectConfig<T>) {
+    ensureDBOSIsNotLaunched();
+    const name = config.name;
+    // Every check runs before anything changes, so a refused class is left untouched.
+    if (typeof cls !== 'function' || !(cls.prototype instanceof DurableObject)) {
+      throw new DBOSConflictingRegistrationError('A durable object must be a class extending DurableObject');
+    }
+    if (cls.prototype instanceof ConfiguredInstance) {
+      throw new DBOSConflictingRegistrationError(`Durable object ${name} cannot also be a ConfiguredInstance`);
+    }
+    if (typeof name !== 'string' || name === '') {
+      throw new DBOSConflictingRegistrationError('A durable object name must be a non-empty string');
+    }
+    if (getDurableObjectInfo(cls)) {
+      throw new DBOSConflictingRegistrationError(`Class ${cls.name} is already registered as a durable object`);
+    }
+    if (getDurableObjectClass(name)) {
+      throw new DBOSConflictingRegistrationError(`Duplicate registration of durable object '${name}'`);
+    }
+    if (getClassAlias(cls) !== undefined) {
+      throw new DBOSConflictingRegistrationError(
+        `Durable object ${name} cannot also be named with @DBOS.className; its object name is its only name`,
+      );
+    }
+    if (isClassNameInUse(name, cls)) {
+      throw new DBOSConflictingRegistrationError(
+        `Durable object name '${name}' is already used by a registered class; object and class names share one namespace`,
+      );
+    }
+    const workflows = Object.entries(config.workflows ?? {}) as [string, WorkflowConfig][];
+    const steps = Object.entries(config.steps ?? {}) as [string, StepConfig][];
+    const listed = new Set<string>();
+    for (const [method] of [...workflows, ...steps]) {
+      const fn: unknown = (cls.prototype as unknown as Record<string, unknown>)[method];
+      if (method === 'constructor' || typeof fn !== 'function') {
+        throw new DBOSConflictingRegistrationError(`Durable object ${name} has no method ${method} to register`);
+      }
+      if (listed.has(method)) {
+        throw new DBOSConflictingRegistrationError(
+          `Durable object ${name} lists ${method} as both a workflow and a step`,
+        );
+      }
+      if (getFunctionRegistration(fn)) {
+        throw new DBOSConflictingRegistrationError(
+          `Durable object ${name} method ${method} is already registered, for example by a decorator`,
+        );
+      }
+      listed.add(method);
+    }
+    // Static workflows would run without their object; inherited workflows need a registered base.
+    for (let c: unknown = cls; c && c !== DurableObject && c !== Object; c = Object.getPrototypeOf(c)) {
+      const isOwn = c === cls;
+      const registeredBase = !isOwn && getDurableObjectInfo(c) !== undefined;
+      for (const op of getOwnClassOperations(c)) {
+        if (!op.workflowConfig) continue;
+        const where = isOwn ? '' : ` inherited from ${(c as { name: string }).name}`;
+        if (!op.isInstance) {
+          throw new DBOSConflictingRegistrationError(
+            `Durable object ${name} workflow ${op.name}${where} must be an instance method to be a workflow`,
+          );
+        }
+        if (!isOwn && !registeredBase) {
+          const base = (c as { name: string }).name;
+          throw new DBOSConflictingRegistrationError(
+            `Durable object ${name} inherits workflow ${base}.${op.name} from a class that is not a durable object: register ${base} as a durable object too, or list the method in ${name}'s registration`,
+          );
+        }
+      }
+    }
+
+    const proto = cls.prototype as unknown as Record<string, unknown>;
+    for (const [method, wfConfig] of workflows) {
+      const fn = proto[method] as (...args: unknown[]) => Promise<unknown>;
+      proto[method] = DBOS.registerWorkflow(fn, { ...wfConfig, name: wfConfig.name ?? method, ctorOrProto: proto });
+    }
+    for (const [method, stepConfig] of steps) {
+      const fn = proto[method] as (...args: unknown[]) => Promise<unknown>;
+      const { name: stepName, ...rest } = stepConfig as StepConfig & { name?: string };
+      proto[method] = DBOS.registerStep(fn, { ...rest, name: stepName ?? method, ctorOrProto: proto });
+    }
+    setClassAlias(cls, name);
+    for (const op of getOwnClassOperations(cls)) {
+      if (op.isInstance) op.isDurableObjectMethod = true;
+    }
+    recordDurableObject(cls, name);
+    // Refs serialize as their ID and are rebuilt with ref(), so live dependencies are never stored.
+    registerSerializationRecipe<DurableObject, string>({
+      name: `DBOS.DurableObject:${name}`,
+      isApplicable: (v): v is DurableObject => v instanceof DurableObject && v.constructor === cls,
+      serialize: (v) => v.objectID,
+      deserialize: (objectID) => {
+        const objectClass = getDurableObjectClass(name);
+        if (!objectClass) {
+          throw new DBOSError(`Durable object '${name}' is not registered`);
+        }
+        return objectClass.ref(objectID);
+      },
+    });
   }
 
   /**
@@ -2445,10 +2658,16 @@ export class DBOS {
     // Set by DBOS.withShardKey; a workflow never inherits its caller's own key.
     const shardKey = nextWorkflowShardKey(ppctx);
 
-    const instance = $this === undefined || typeof $this === 'function' ? undefined : ($this as ConfiguredInstance);
-    if (instance && !(instance instanceof ConfiguredInstance)) {
+    const instance =
+      $this === undefined || typeof $this === 'function' ? undefined : ($this as ConfiguredInstance | DurableObject);
+    if (instance && !(instance instanceof ConfiguredInstance) && !(instance instanceof DurableObject)) {
       throw new DBOSInvalidWorkflowTransitionError(
-        'Attempt to call a `workflow` function on an object that is not a `ConfiguredInstance`',
+        'Attempt to call a `workflow` function on an object that is not a `ConfiguredInstance` or a durable object ref',
+      );
+    }
+    if (regOP.isDurableObjectMethod && !(instance instanceof DurableObject)) {
+      throw new DBOSInvalidWorkflowTransitionError(
+        `Durable object workflow ${regOP.name} must be called on an instance obtained with ref(objectID)`,
       );
     }
 
@@ -2491,7 +2710,7 @@ export class DBOS {
       const pwfid = ppctx!.workflowId!;
       const wfParams: WorkflowParams = {
         workflowUUID: wfId || childWorkflowID(pwfid, funcId!, ppctx?.shardKey, shardKey),
-        configuredInstance: instance,
+        target: instance,
         queueName,
         timeoutMS,
         // Detach child deadline if a null timeout is configured
@@ -2512,7 +2731,7 @@ export class DBOS {
         workflowUUID: wfId,
         queueName,
         enqueueOptions: params.enqueueOptions,
-        configuredInstance: instance,
+        target: instance,
         timeoutMS,
         duplicationPolicy: params.duplicationPolicy,
         workflowIDReusePolicy: params.workflowIDReusePolicy,
@@ -2662,14 +2881,14 @@ export class DBOS {
 
       const invokeWrapper = async function (this: This, ...rawArgs: Args): Promise<Return> {
         ensureDBOSIsLaunched('steps');
-        let inst: ConfiguredInstance | undefined = undefined;
+        let inst: ConfiguredInstance | DurableObject | undefined = undefined;
         if (this === undefined || typeof this === 'function') {
           // This is static
         } else {
-          inst = this as ConfiguredInstance;
-          if (!(inst instanceof ConfiguredInstance)) {
+          inst = this as ConfiguredInstance | DurableObject;
+          if (!(inst instanceof ConfiguredInstance) && !(inst instanceof DurableObject)) {
             throw new DBOSInvalidWorkflowTransitionError(
-              'Attempt to call a `step` function on an object that is not a `ConfiguredInstance`',
+              'Attempt to call a `step` function on an object that is not a `ConfiguredInstance` or a durable object ref',
             );
           }
         }
@@ -2743,13 +2962,7 @@ export class DBOS {
           // There should probably be checks here about the compatibility of the StepConfig...
           return callFunc.call(this, ...rawArgs);
         }
-        return await DBOSExecutor.globalInstance!.callStepFunction(
-          callFunc as TypedAsyncFunction<Args, Return>,
-          name,
-          config,
-          inst ?? null,
-          ...rawArgs,
-        );
+        return await DBOSExecutor.globalInstance!.callStepFunction(callFunc, name, config, inst ?? null, ...rawArgs);
       }
 
       return callFunc.call(this, ...rawArgs);
@@ -2780,12 +2993,7 @@ export class DBOS {
         // There should probably be checks here about the compatibility of the StepConfig...
         return func();
       }
-      return DBOSExecutor.globalInstance!.callStepFunction<[], Return>(
-        func as unknown as TypedAsyncFunction<[], Return>,
-        name,
-        config,
-        null,
-      );
+      return DBOSExecutor.globalInstance!.callStepFunction<[], Return>(func, name, config, null);
     }
 
     return func();
@@ -2957,20 +3165,15 @@ export class DBOS {
   static async createSchedule(options: {
     scheduleName: string;
     workflowFn: ScheduledWorkflowFn;
+    /** The durable object to run `workflowFn` on, when it is one of that object's workflow methods. */
+    object?: DurableObject;
     schedule: string;
     context?: unknown;
     options?: ScheduleOptions;
   }): Promise<void> {
     ensureDBOSIsLaunched('createSchedule');
 
-    const reg = getFunctionRegistration(options.workflowFn);
-    if (reg?.isInstance) {
-      throw new DBOSError(
-        `Cannot schedule instance method "${reg.name}". Only static methods and free functions can be used in schedules.`,
-      );
-    }
-
-    const { className, name: funcName } = getRegisteredFunctionFullName(options.workflowFn);
+    const target = scheduleTarget(options.workflowFn, options.object);
     validateCrontab(options.schedule);
     if (options.options?.cronTimezone) {
       validateTimezone(options.options.cronTimezone);
@@ -2983,8 +3186,8 @@ export class DBOS {
       const schedInternal: WorkflowScheduleInternal = {
         scheduleId: createScheduleId(),
         scheduleName: options.scheduleName,
-        workflowName: funcName,
-        workflowClassName: className,
+        workflowName: target.workflowName,
+        workflowClassName: target.workflowClassName,
         schedule: options.schedule,
         status: 'ACTIVE',
         context: await serializer.stringify(options.context),
@@ -2994,6 +3197,9 @@ export class DBOS {
         queueName: options.options?.queueName ?? null,
         applicationName: globalParams.appName,
         shardKey: options.options?.shardKey,
+        objectName: target.objectName,
+        objectID: target.objectID,
+        queuePartitionKey: options.options?.queuePartitionKey,
       };
       return DBOSExecutor.globalInstance!.systemDatabase.createSchedule(schedInternal, client);
     }, 'DBOS.createSchedule');
@@ -3088,11 +3294,14 @@ export class DBOS {
     schedules: Array<{
       scheduleName: string;
       workflowFn: ScheduledWorkflowFn;
+      /** The durable object to run `workflowFn` on, when it is one of that object's workflow methods. */
+      object?: DurableObject;
       schedule: string;
       context?: unknown;
       automaticBackfill?: boolean;
       cronTimezone?: string;
       queueName?: string;
+      queuePartitionKey?: string;
       shardKey?: string;
     }>,
   ): Promise<void> {
@@ -3104,13 +3313,7 @@ export class DBOS {
     const serializer = DBOSExecutor.globalInstance!.serializer;
     const internals: WorkflowScheduleInternal[] = [];
     for (const sched of schedules) {
-      const reg = getFunctionRegistration(sched.workflowFn);
-      if (reg?.isInstance) {
-        throw new DBOSError(
-          `Cannot schedule instance method "${reg.name}". Only static methods and free functions can be used in schedules.`,
-        );
-      }
-      const { className, name: funcName } = getRegisteredFunctionFullName(sched.workflowFn);
+      const target = scheduleTarget(sched.workflowFn, sched.object);
       validateCrontab(sched.schedule);
       if (sched.cronTimezone) {
         validateTimezone(sched.cronTimezone);
@@ -3118,8 +3321,8 @@ export class DBOS {
       internals.push({
         scheduleId: createScheduleId(),
         scheduleName: sched.scheduleName,
-        workflowName: funcName,
-        workflowClassName: className,
+        workflowName: target.workflowName,
+        workflowClassName: target.workflowClassName,
         schedule: sched.schedule,
         status: 'ACTIVE',
         context: await serializer.stringify(sched.context),
@@ -3129,6 +3332,9 @@ export class DBOS {
         cronTimezone: sched.cronTimezone ?? null,
         queueName: sched.queueName ?? null,
         shardKey: sched.shardKey,
+        objectName: target.objectName,
+        objectID: target.objectID,
+        queuePartitionKey: sched.queuePartitionKey,
       });
     }
 

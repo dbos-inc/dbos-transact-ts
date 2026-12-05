@@ -38,7 +38,7 @@ new InstanceHolder('batch-enqueue-instance');
 // The registered function, not a bound one: the registry is keyed by the prototype's method, and
 // binding it would produce a different object that the registry has never seen.
 // eslint-disable-next-line @typescript-eslint/unbound-method
-const instanceWf = InstanceHolder.prototype.instanceWorkflow as (value: string) => Promise<void>;
+const instanceWf = InstanceHolder.prototype.instanceWorkflow;
 
 /** An undeclared queue: rows stay ENQUEUED, so nothing executes them out from under the test. */
 function unpolledQueue() {

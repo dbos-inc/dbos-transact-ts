@@ -43,7 +43,7 @@ type Options = postgres.Options<{}>;
 const asyncLocalCtx = new AsyncLocalStorage<PostgresDataSourceContext>();
 
 function sqlExecutor(sql: Sql | postgres.TransactionSql): DataSourceSQLExecutor {
-  return async (text) => (await sql.unsafe(text)) as unknown as Record<string, unknown>[];
+  return async (text) => await sql.unsafe(text);
 }
 
 class PostgresTransactionHandler implements DataSourceTransactionHandler {
@@ -190,7 +190,7 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
         const result = await this.#db.begin<Return>(`${isolationLevel} ${accessMode}`, async (client) => {
           // execute user's transaction function
           const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-            return (await func.call(target, ...args)) as Return;
+            return await func.call(target, ...args);
           });
 
           // save the output of read/write transactions
