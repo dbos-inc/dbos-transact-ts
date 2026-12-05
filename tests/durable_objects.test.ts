@@ -590,3 +590,25 @@ describeUnlessSharded('durable object execution', () => {
     }
   });
 });
+
+// Last: once registered, these classes refuse every launch.
+describe('durable object workflow shadowing', () => {
+  test('launch refuses a registered override of an inherited workflow', async () => {
+    @DBOS.durableObject('ShadowBase')
+    class ShadowBase extends DurableObject {
+      @DBOS.workflow()
+      async run(): Promise<void> {}
+    }
+    // Recovery of ShadowBase.run on a ShadowSub would find this override instead.
+    @DBOS.durableObject('ShadowSub')
+    class ShadowSub extends ShadowBase {
+      @DBOS.workflow()
+      override async run(): Promise<void> {
+        await super.run();
+      }
+    }
+    void ShadowSub;
+    DBOS.setConfig(generateDBOSTestConfig());
+    await expect(DBOS.launch()).rejects.toThrow(/Durable object ShadowSub shadows workflow ShadowBase.run/);
+  });
+});
