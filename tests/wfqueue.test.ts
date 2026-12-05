@@ -2342,6 +2342,44 @@ describe('delay-tests', () => {
     expect((await resumeHandle.getStatus())?.status).toBe(StatusString.SUCCESS);
   });
 
+  // The release time is a bigint column: a delay finer than a millisecond is stored to the nearest one.
+  test('test_delay_finer_than_a_millisecond', async () => {
+    const handle = await DBOS.startWorkflow(TestDelayWFs, {
+      queueName: TestDelayWFs.queue.name,
+      enqueueOptions: { delaySeconds: 60.0005 },
+    }).testWorkflowStr();
+    const enqueuedUntil = (await handle.getStatus())?.delayUntilEpochMS;
+    expect(Number.isInteger(enqueuedUntil)).toBe(true);
+
+    await DBOS.setWorkflowDelay(handle.workflowID, 120.0005);
+    const delayedUntil = (await handle.getStatus())?.delayUntilEpochMS;
+    expect(Number.isInteger(delayedUntil)).toBe(true);
+    expect(delayedUntil).toBeGreaterThan(enqueuedUntil!);
+
+    await DBOS.setWorkflowDelay(handle.workflowID, { delaySeconds: 180.0005 });
+    expect(Number.isInteger((await handle.getStatus())?.delayUntilEpochMS)).toBe(true);
+    const until = Date.now() + 240000.5;
+    await DBOS.setWorkflowDelay(handle.workflowID, { delayUntilEpochMS: until });
+    expect((await handle.getStatus())?.delayUntilEpochMS).toBe(Math.round(until));
+
+    const client = await DBOSClient.create({ systemDatabaseUrl: config.systemDatabaseUrl! });
+    try {
+      const clientHandle = await client.enqueue({
+        queueName: TestDelayWFs.queue.name,
+        workflowName: 'testWorkflowStr',
+        workflowClassName: 'TestDelayWFs',
+        delaySeconds: 60.0005,
+      });
+      expect(Number.isInteger((await clientHandle.getStatus())?.delayUntilEpochMS)).toBe(true);
+      await client.setWorkflowDelay(clientHandle.workflowID, 120.0005);
+      expect(Number.isInteger((await clientHandle.getStatus())?.delayUntilEpochMS)).toBe(true);
+      await client.cancelWorkflow(clientHandle.workflowID);
+    } finally {
+      await client.destroy();
+    }
+    await DBOS.cancelWorkflow(handle.workflowID);
+  });
+
   test('test_setWorkflowDelay', async () => {
     // Start a workflow with a long delay
     const handle = await DBOS.startWorkflow(TestDelayWFs, {

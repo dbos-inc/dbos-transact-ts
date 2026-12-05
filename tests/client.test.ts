@@ -195,6 +195,26 @@ describe('DBOSClient', () => {
     }
   });
 
+  test('checkConnection-probes-the-database', async () => {
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      await expect(client.checkConnection()).resolves.toBeUndefined();
+    } finally {
+      await client.destroy();
+    }
+
+    // Creating the client does not connect, so only checkConnection reports the database unreachable.
+    const unreachableUrl = new URL(systemDatabaseUrl);
+    unreachableUrl.hostname = '127.0.0.1';
+    unreachableUrl.port = '1';
+    const unreachable = await DBOSClient.create({ systemDatabaseUrl: unreachableUrl.toString() });
+    try {
+      await expect(unreachable.checkConnection()).rejects.toThrow();
+    } finally {
+      await unreachable.destroy();
+    }
+  });
+
   test('enqueue-records-authentication', async () => {
     await DBOS.launch();
     await registerTestQueue();

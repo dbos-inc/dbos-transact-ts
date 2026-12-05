@@ -97,6 +97,7 @@ describeUnlessSharded('auto-upgrade-launch', () => {
     conductor.requests.length = 0;
     jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
       ConductorWebsocket: NoopConductor,
+      ConductorClient: class {},
       AutoUpgradePass: RecordingPass,
       ShardedSystemDatabase: class {},
       Suspend: class {},
@@ -318,7 +319,10 @@ describeUnlessSharded('auto-upgrade-loop', () => {
 });
 
 test('the loaded package must provide the pass', () => {
-  jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({ ConductorWebsocket: NoopConductor }));
+  jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+    ConductorWebsocket: NoopConductor,
+    ConductorClient: class {},
+  }));
   expect(() => enterprise.load(enterprise.AUTO_UPGRADE.description)).toThrow(DBOSInitializationError);
   expect(() => enterprise.load(enterprise.AUTO_UPGRADE.description)).toThrow(
     'Auto-upgrading workflows requires @dbos-inc/dbos-enterprise',
