@@ -673,7 +673,7 @@ export class DBOSExecutor {
     const delaySeconds = params.enqueueOptions?.delaySeconds;
     let delayUntilEpochMS =
       params.queueName !== undefined && delaySeconds !== undefined && delaySeconds > 0
-        ? Date.now() + delaySeconds * 1000
+        ? Math.round(Date.now() + delaySeconds * 1000)
         : undefined;
     const debounceDeadlineEpochMS = params.enqueueOptions?.debounceDeadlineEpochMS;
     if (
