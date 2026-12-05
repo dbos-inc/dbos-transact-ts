@@ -87,6 +87,7 @@ import {
   isClassNameInUse,
   setClassAlias,
   getOwnClassOperations,
+  getOwnClassOperationsByName,
   findClassOperation,
 } from './decorators';
 import {
@@ -862,6 +863,7 @@ export class DBOS {
     }
 
     finalizeClassRegistrations();
+    DBOS.#refuseShadowedObjectWorkflows();
     // Durable objects are not supported on a sharded system database yet.
     if (internalConfig.sharding && registeredDurableObjectNames().length > 0) {
       throw new DBOSError(
@@ -2464,6 +2466,27 @@ export class DBOS {
       DBOS.#registerDurableObject(ctor, { name });
     }
     return clsdec;
+  }
+
+  // Recovery finds a workflow by name from the object's class upward, so each inherited workflow must still resolve to itself.
+  static #refuseShadowedObjectWorkflows() {
+    for (const objectName of registeredDurableObjectNames()) {
+      const cls = getDurableObjectClass(objectName)!;
+      for (
+        let base = Object.getPrototypeOf(cls) as object;
+        base !== DurableObject;
+        base = Object.getPrototypeOf(base) as object
+      ) {
+        if (!getDurableObjectInfo(base)) continue;
+        for (const [opName, op] of getOwnClassOperationsByName(base)) {
+          if (op.workflowConfig && findClassOperation(cls, opName) !== op) {
+            throw new DBOSConflictingRegistrationError(
+              `Durable object ${objectName} shadows workflow ${(base as { name: string }).name}.${opName} with another registered ${opName}, and recovery could not tell them apart: rename one, or leave the override unregistered`,
+            );
+          }
+        }
+      }
+    }
   }
 
   static #registerDurableObject<T extends DurableObject>(cls: DurableObjectClass<T>, config: DurableObjectConfig<T>) {

@@ -72,6 +72,14 @@ class AgentBase extends DurableObject {
 @DBOS.durableObject('SupportAgent')
 class SupportAgent extends AgentBase {}
 
+// An unregistered override is a plain method, so recovery still finds the inherited workflow.
+@DBOS.durableObject('PlainOverride')
+class PlainOverride extends AgentBase {
+  override async hello(): Promise<string> {
+    return super.hello();
+  }
+}
+
 const flaky = { failing: false };
 
 @DBOS.durableObject('Flaky')
@@ -224,6 +232,11 @@ class Store extends DurableObject {
     await this.writeFromStep(value);
     return await this.state.get<string>('fromStep');
   }
+
+  @DBOS.workflow()
+  async readKeys(keys: string[]): Promise<string[]> {
+    return Object.keys(await this.state.getMany(keys));
+  }
 }
 
 // Refs passed around as arguments, results, step outputs and state values.
@@ -338,6 +351,12 @@ describeUnlessSharded('durable object execution', () => {
     const forked = await DBOS.forkWorkflow(wfid, 0);
     expect(await forked.getResult()).toBe('SupportAgent:c');
     expect(await forked.getStatus()).toMatchObject({ objectName: 'SupportAgent', objectID: 'c' });
+
+    const plainID = randomUUID();
+    await DBOS.withNextWorkflowID(plainID, async () => {
+      expect(await PlainOverride.ref('d').hello()).toBe('PlainOverride:d');
+    });
+    expect(await (await redispatchWorkflowById(plainID)).getResult()).toBe('PlainOverride:d');
   });
 
   test('a workflow ID in use on another object conflicts', async () => {
@@ -447,6 +466,15 @@ describeUnlessSharded('durable object execution', () => {
     await state.clearAll();
     expect(await state.keys()).toEqual([]);
 
+    // Keys named like Object.prototype members are ordinary keys.
+    expect(await state.get('constructor', 0)).toBe(0);
+    expect(await state.getMany(['constructor', 'toString'])).toEqual({});
+    await state.set('__proto__', 5);
+    expect(await state.get('__proto__')).toBe(5);
+    const many = await state.getMany(['__proto__']);
+    expect(Object.keys(many)).toEqual(['__proto__']);
+    expect(Object.getPrototypeOf(many)).toBe(Object.prototype);
+
     await expect(state.get('')).rejects.toThrow(/non-empty string/);
     await expect(state.getMany('a' as unknown as string[])).rejects.toThrow(/array of keys/);
     await expect(state.setMany({ '': 1 })).rejects.toThrow(/non-empty string/);
@@ -467,6 +495,16 @@ describeUnlessSharded('durable object execution', () => {
     await store.state.set('n', 99);
     expect(await (await redispatchWorkflowById(wfid)).getResult()).toBe(1);
     expect(await store.state.get('n')).toBe(99);
+  });
+
+  test('a __proto__ key survives a replayed getMany', async () => {
+    const store = Store.ref(`proto-${randomUUID()}`);
+    await store.state.set('__proto__', 1);
+    const wfid = randomUUID();
+    await DBOS.withNextWorkflowID(wfid, async () => {
+      expect(await store.readKeys(['__proto__', 'constructor'])).toEqual(['__proto__']);
+    });
+    expect(await (await redispatchWorkflowById(wfid)).getResult()).toEqual(['__proto__']);
   });
 
   test('steps write state', async () => {

@@ -523,6 +523,11 @@ export function findClassOperation(ctor: object, name: string): MethodRegistrati
   return undefined;
 }
 
+/** The operations registered on exactly this class, not its bases, by the name each is registered under. */
+export function getOwnClassOperationsByName(ctor: object): ReadonlyMap<string, MethodRegistrationBase> {
+  return getClassRegistration(ctor, false).reg?.reg.registeredOperationsByName ?? new Map();
+}
+
 /** The operations registered on exactly this class, not its bases. */
 export function getOwnClassOperations(ctor: object): MethodRegistrationBase[] {
   return [...(getClassRegistration(ctor, false).reg?.reg.allRegisteredOperations.values() ?? [])];

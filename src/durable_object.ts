@@ -72,8 +72,8 @@ export class DurableObjectState {
     checkKey(key);
     // Recorded as whether the key was set, so a replay tells an unset key from a stored null.
     const found = await this.#read('get', async (client) => {
-      const values = await this.#readValues([key], client);
-      return key in values ? { present: true, value: values[key] } : { present: false };
+      const entry = (await this.#readEntries([key], client)).find(([k]) => k === key);
+      return entry ? { present: true, value: entry[1] } : { present: false };
     });
     return found.present ? (found.value as T) : defaultValue;
   }
@@ -85,7 +85,10 @@ export class DurableObjectState {
     }
     keys.forEach(checkKey);
     const wanted = [...keys];
-    return await this.#read('getMany', (client) => this.#readValues(wanted, client));
+    // Recorded as entries: a serialized object would drop a key such as __proto__ on replay.
+    const entries = await this.#read('getMany', (client) => this.#readEntries(wanted, client));
+    // fromEntries defines own properties, so a __proto__ key stays a key instead of setting the prototype.
+    return Object.fromEntries(entries);
   }
 
   /** The keys that are set, sorted. */
@@ -121,14 +124,14 @@ export class DurableObjectState {
     await this.#write('clearAll', undefined, undefined, true, undefined);
   }
 
-  async #readValues(keys: string[], client: PoolClient | undefined): Promise<Record<string, unknown>> {
+  async #readEntries(keys: string[], client: PoolClient | undefined): Promise<[string, unknown][]> {
     const rows = await getSystemDatabase().getObjectState(this.objectName, this.objectID, keys, client);
     const serializer = DBOSExecutor.globalInstance!.serializer;
-    const out: Record<string, unknown> = {};
+    const entries: [string, unknown][] = [];
     for (const row of rows) {
-      out[row.key] = await deserializeValue(row.value, row.serialization, serializer);
+      entries.push([row.key, await deserializeValue(row.value, row.serialization, serializer)]);
     }
-    return out;
+    return entries;
   }
 
   #read<T>(op: string, read: (client: PoolClient | undefined) => Promise<T>): Promise<T> {
