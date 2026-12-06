@@ -172,6 +172,11 @@ export const BACKGROUND_JOB_LOCK_IDLE_TIMEOUT_MS = 5000;
 const DB_NOW_MS = Symbol('DB_NOW_MS');
 const DB_NOW_MS_SQL = '(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint';
 
+/** Escape `\`, `%` and `_` so the value is matched literally as a LIKE prefix (default escape character is `\`). */
+function escapeLikePrefix(prefix: string): string {
+  return prefix.replace(/[\\%_]/g, '\\$&');
+}
+
 /** Orders strings by code unit, which matches Postgres's "C" collation outside surrogate pairs. */
 export function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -5650,11 +5655,11 @@ export class SystemDatabase {
           (_, i) => `workflow_status.workflow_uuid LIKE $${paramCounter + i}`,
         );
         whereClauses.push(`(${likeClauses.join(' OR ')})`);
-        params.push(...input.workflow_id_prefix.map((p) => `${p}%`));
+        params.push(...input.workflow_id_prefix.map((p) => `${escapeLikePrefix(p)}%`));
         paramCounter += input.workflow_id_prefix.length;
       } else {
         whereClauses.push(`workflow_status.workflow_uuid LIKE $${paramCounter}`);
-        params.push(`${input.workflow_id_prefix}%`);
+        params.push(`${escapeLikePrefix(input.workflow_id_prefix)}%`);
         paramCounter++;
       }
     }
@@ -5840,7 +5845,7 @@ export class SystemDatabase {
         ? filters.scheduleNamePrefix
         : [filters.scheduleNamePrefix];
       const likeClauses = prefixes.map((p) => {
-        params.push(`${p}%`);
+        params.push(`${escapeLikePrefix(p)}%`);
         return `schedule_name LIKE $${paramIdx++}`;
       });
       conditions.push(`(${likeClauses.join(' OR ')})`);
