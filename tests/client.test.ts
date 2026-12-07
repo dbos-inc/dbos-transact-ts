@@ -515,6 +515,23 @@ describe('DBOSClient', () => {
     }
   });
 
+  test('DBOSClient-getResult-timeout', async () => {
+    await DBOS.launch();
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      // The workflow waits for a message, so it cannot complete before the timeout.
+      const { workflowID } = await DBOS.startWorkflow(ClientTest).sendTest('timeout-topic');
+      const start = Date.now();
+      await expect(client.getResult(workflowID, { timeoutSeconds: 0.5, pollingIntervalMs: 50 })).resolves.toBeNull();
+      expect(Date.now() - start).toBeGreaterThanOrEqual(500);
+
+      await client.send(workflowID, 'hello', 'timeout-topic');
+      await expect(client.getResult(workflowID, 30)).resolves.toBe('hello');
+    } finally {
+      await client.destroy();
+    }
+  });
+
   test('DBOSClient-enqueue-and-get-result-portable', async () => {
     await DBOS.launch();
     await registerTestQueue();
