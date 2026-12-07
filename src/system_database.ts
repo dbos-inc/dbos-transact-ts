@@ -3883,7 +3883,6 @@ export class SystemDatabase {
     }
   }
 
-  @dbRetry()
   // A missing row normally means the workflow has not been inserted yet, so
   // polling for it is correct. Callers that know the row must already exist
   // (e.g. a run parking on an outcome it just failed to write) pass
@@ -3898,14 +3897,26 @@ export class SystemDatabase {
     failIfMissing?: boolean,
   ): Promise<SystemDatabaseStoredResult | undefined> {
     const timeoutms = timeoutSeconds !== undefined ? timeoutSeconds * 1000 : undefined;
+    // Set outside the retries, so a lost connection does not restart the clock.
     let finishTime = timeoutms !== undefined ? Date.now() + timeoutms : undefined;
-    const pollIntervalMs = pollingIntervalMs ?? this.dbPollingIntervalResultMs;
+    return await this.withDbRetry(async () => {
+      // Record the durable timeout deadline once before polling. durableSleepInternal persists it on the
+      // first call and reads back the same value on recovery, so it never changes across iterations.
+      if (timerFuncID !== undefined && callerID !== undefined && timeoutms !== undefined) {
+        finishTime = await this.durableSleepInternal(callerID, timerFuncID, timeoutms);
+      }
+      return await this.#pollWorkflowResult(workflowID, finishTime, callerID, pollingIntervalMs, failIfMissing);
+    });
+  }
 
-    // Record the durable timeout deadline once before polling. durableSleepInternal persists it on the
-    // first call and reads back the same value on recovery, so it never changes across iterations.
-    if (timerFuncID !== undefined && callerID !== undefined && timeoutms !== undefined) {
-      finishTime = await this.durableSleepInternal(callerID, timerFuncID, timeoutms);
-    }
+  async #pollWorkflowResult(
+    workflowID: string,
+    finishTime?: number,
+    callerID?: string,
+    pollingIntervalMs?: number,
+    failIfMissing?: boolean,
+  ): Promise<SystemDatabaseStoredResult | undefined> {
+    const pollIntervalMs = pollingIntervalMs ?? this.dbPollingIntervalResultMs;
 
     while (true) {
       if (callerID) await this.checkIfCanceledLimited(callerID);

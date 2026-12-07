@@ -28,6 +28,7 @@ import {
   DBOS,
   runInternalStep,
   type GetEventOptions,
+  type GetResultOptions,
   type WorkflowHandleGetResultOptions,
   type WaitFirstOptions,
   type WaitAllOptions,
@@ -64,7 +65,13 @@ import {
   DBOSUnexpectedStepError,
   DBOSExternalStoreNotConfiguredError,
 } from './error';
-import { childWorkflowID, functionIDGetIncrement, getCurrentContextStore, getNextWFID } from './context';
+import {
+  childWorkflowID,
+  functionIDGetIncrement,
+  getCurrentContextStore,
+  getNextWFID,
+  runWithAbortableDbRetries,
+} from './context';
 import * as enterprise from './enterprise';
 import { checkExternalStores, type ExternalObjectRef, type ExternalStore } from './external_storage';
 import { ARCHIVE_SHARDED_REFUSED, importArchivedWorkflow, type WorkflowArchive } from './workflow_archive';
@@ -154,6 +161,38 @@ interface ClientSendOptions {
   shardKey?: string;
 }
 
+/** A workflow's result, or null if it does not complete within `timeoutSeconds`; the body of a `DBOSClient.getResult` step. */
+async function awaitClientResult<R>(
+  sysdb: SystemDatabase,
+  workflowID: string,
+  shardKey: string | undefined,
+  pollingIntervalMs?: number,
+  timeoutSeconds?: number,
+): Promise<R | null> {
+  const wait = () =>
+    bindShardKeys([[workflowID, shardKey]], () =>
+      sysdb.awaitWorkflowResult(workflowID, timeoutSeconds, undefined, undefined, pollingIntervalMs),
+    );
+  // Within a workflow, a connection error would be recorded, so there the wait outlasts the outage instead.
+  const res =
+    timeoutSeconds === undefined || DBOS.isWithinWorkflow()
+      ? await wait()
+      : await runWithAbortableDbRetries(timeoutSignal(timeoutSeconds * 1000), wait);
+  if (res === undefined) return null;
+  if (res.cancelled) {
+    throw new DBOSAwaitedWorkflowCancelledError(workflowID);
+  }
+  if (res.maxRecoveryAttemptsExceeded) {
+    throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(workflowID);
+  }
+  return await DBOSExecutor.reviveResultOrError<R>(res, sysdb.serializer);
+}
+
+// AbortSignal.timeout takes only a non-negative integer, and Node fires a timer above 2^31 - 1 at once.
+function timeoutSignal(ms: number): AbortSignal {
+  return AbortSignal.timeout(Math.min(Math.max(0, Math.ceil(ms)), 2 ** 31 - 1));
+}
+
 export class ClientHandle<R> implements WorkflowHandle<R> {
   constructor(
     readonly systemDatabase: SystemDatabase,
@@ -173,18 +212,9 @@ export class ClientHandle<R> implements WorkflowHandle<R> {
   async getResult(options?: WorkflowHandleGetResultOptions): Promise<R> {
     if (options?.suspend) throw new DBOSError('A DBOSClient handle cannot suspend');
     const pollingIntervalMs = resolvePollingIntervalMs(options);
-    return await clientStep('DBOSClient.getResult', async () => {
-      const res = await bindShardKeys([[this.workflowID, this.shardKey]], () =>
-        this.systemDatabase.awaitWorkflowResult(this.workflowID, undefined, undefined, undefined, pollingIntervalMs),
-      );
-      if (res?.cancelled) {
-        throw new DBOSAwaitedWorkflowCancelledError(this.workflowID);
-      }
-      if (res?.maxRecoveryAttemptsExceeded) {
-        throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(this.workflowID);
-      }
-      return await DBOSExecutor.reviveResultOrError<R>(res!, this.systemDatabase.serializer);
-    });
+    return (await clientStep('DBOSClient.getResult', () =>
+      awaitClientResult<R>(this.systemDatabase, this.workflowID, this.shardKey, pollingIntervalMs),
+    )) as R;
   }
 }
 
@@ -865,6 +895,34 @@ export class DBOSClient {
       );
       return (await deserializeValue(evt.serializedValue, evt.serialization, this.serializer)) as T;
     });
+  }
+
+  /**
+   * Waits for a workflow to complete and returns its result.
+   * @param workflowID - The ID of the workflow.
+   * @param options - Timeout in seconds, or {@link GetResultOptions}; if no timeout or deadline is set, waits indefinitely. A client created with a `conductorKey` accepts neither.
+   * @returns The return value of the workflow, or throws the exception thrown by the workflow, or `null` if times out
+   */
+  async getResult<T>(workflowID: string, options?: number | GetResultOptions): Promise<T | null> {
+    const opts = typeof options === 'object' ? options : undefined;
+    if (opts?.suspend) throw new DBOSError('A DBOSClient cannot suspend');
+    validateShardKey(opts?.shardKey);
+    const timeoutSeconds = resolveTimeoutSeconds(options);
+    if (this.#conductor !== undefined && timeoutSeconds !== undefined) {
+      throw new DBOSError('A getResult timeout is not supported by a DBOSClient created with a conductorKey.');
+    }
+    const pollingIntervalMs = resolvePollingIntervalMs(options);
+    return await clientStep('DBOSClient.getResult', async () =>
+      this.#conductor !== undefined
+        ? ((await this.#conductor.awaitWorkflowResult(workflowID, opts?.shardKey, pollingIntervalMs)) as T)
+        : await awaitClientResult<T>(
+            this.systemDatabase,
+            workflowID,
+            opts?.shardKey,
+            pollingIntervalMs,
+            timeoutSeconds,
+          ),
+    );
   }
 
   /**
