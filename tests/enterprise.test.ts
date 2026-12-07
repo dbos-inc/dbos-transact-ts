@@ -67,6 +67,166 @@ describe('enterprise-loader', () => {
     );
     expect(created).not.toHaveBeenCalled();
   });
+
+  test('a conductorKey client takes its Conductor URL from DBOS_DOMAIN unless given one', async () => {
+    const made: enterprise.ConductorClientOptions[] = [];
+    let stopped = 0;
+    class RecordingClient {
+      constructor(options: enterprise.ConductorClientOptions) {
+        made.push(options);
+      }
+      checkConnection() {
+        return Promise.resolve();
+      }
+      stop() {
+        stopped += 1;
+        return Promise.resolve();
+      }
+    }
+    jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: RecordingClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    const created = jest.spyOn(systemDatabase, 'createSystemDatabase');
+    const originalDomain = process.env.DBOS_DOMAIN;
+    process.env.DBOS_DOMAIN = 'conductor.example';
+    try {
+      const client = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
+      expect(made[0]).toMatchObject({
+        conductorURL: 'wss://conductor.example/conductor/v1alpha1',
+        conductorKey: 'k',
+        appName: 'a',
+      });
+      expect(client.applicationName).toBe('a');
+      await client.destroy();
+      expect(stopped).toBe(1);
+      await (await DBOSClient.create({ conductorKey: 'k', conductorURL: 'ws://mine', applicationName: 'a' })).destroy();
+      expect(made[1].conductorURL).toBe('ws://mine');
+      // Through Conductor, the client opens no system database.
+      expect(created).not.toHaveBeenCalled();
+    } finally {
+      if (originalDomain === undefined) {
+        delete process.env.DBOS_DOMAIN;
+      } else {
+        process.env.DBOS_DOMAIN = originalDomain;
+      }
+    }
+  });
+
+  // Each of these fails to compile, and is refused again at run time for callers that are not type-checked.
+  test('a conductorKey client is refused with a system database, or without its application', async () => {
+    const load = jest.spyOn(enterprise, 'load');
+    await expect(
+      // @ts-expect-error a client takes a conductorKey or a system database
+      DBOSClient.create({ conductorKey: 'k', applicationName: 'a', systemDatabaseUrl: 'postgresql://localhost/x' }),
+    ).rejects.toThrow('A DBOSClient takes either a conductorKey or a system database, not both.');
+    // @ts-expect-error a conductorURL requires a conductorKey
+    await expect(DBOSClient.create({ conductorURL: 'ws://mine', applicationName: 'a' })).rejects.toThrow(
+      'requires a conductorKey and an applicationName',
+    );
+    // @ts-expect-error a conductorKey requires an applicationName
+    await expect(DBOSClient.create({ conductorKey: 'k' })).rejects.toThrow(
+      'requires a conductorKey and an applicationName',
+    );
+    // @ts-expect-error a conductorKey excludes sharding
+    await expect(DBOSClient.create({ conductorKey: 'k', applicationName: 'a', sharding: true })).rejects.toThrow(
+      'sharding, externalStores and workflowArchive are not supported with a conductorKey.',
+    );
+    // @ts-expect-error a client requires a systemDatabaseUrl or a conductorKey
+    await expect(DBOSClient.create({ applicationName: 'a' })).rejects.toThrow(
+      'A DBOSClient requires a systemDatabaseUrl, or a conductorKey and an applicationName.',
+    );
+    // Refused before the package is loaded.
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  test('a conductorKey client checks workflow attributes before sending them', async () => {
+    const sent: unknown[] = [];
+    class RecordingClient {
+      checkConnection() {
+        return Promise.resolve();
+      }
+      stop() {
+        return Promise.resolve();
+      }
+      updateWorkflowAttributes(workflowID: string, attributes: unknown, options: unknown) {
+        sent.push([workflowID, attributes, options]);
+        return Promise.resolve();
+      }
+    }
+    jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: RecordingClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    const client = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
+    try {
+      // JSON.stringify throws on a BigInt, and writes an object of functions as {}.
+      await expect(client.updateWorkflowAttributes('wf', { count: 1n })).rejects.toThrow(
+        'Invalid workflow attributes: must be JSON-serializable',
+      );
+      await expect(client.updateWorkflowAttributes('wf', { run: () => 1 })).rejects.toThrow(
+        'Invalid workflow attributes: object has no JSON-serializable properties.',
+      );
+      await expect(client.updateWorkflowAttributes('wf', ['a'] as unknown as Record<string, unknown>)).rejects.toThrow(
+        'Invalid workflow attributes: must be a key-value object, got array.',
+      );
+      await expect(client.updateWorkflowAttributes('wf', null, { merge: true })).rejects.toThrow(
+        'Cannot merge null into workflow attributes',
+      );
+      expect(sent).toEqual([]);
+
+      await client.updateWorkflowAttributes('wf', { tier: 'gold' }, { merge: true, shardKey: 's' });
+      await client.updateWorkflowAttributes('wf', null);
+      expect(sent).toEqual([
+        ['wf', { tier: 'gold' }, { merge: true, shardKey: 's' }],
+        ['wf', null, { merge: false, shardKey: undefined }],
+      ]);
+    } finally {
+      await client.destroy();
+    }
+  });
+
+  test('a conductorKey client that cannot connect is stopped', async () => {
+    let stopped = 0;
+    class UnreachableClient {
+      checkConnection() {
+        return Promise.reject(new Error('Not connected to Conductor'));
+      }
+      stop() {
+        stopped += 1;
+        return Promise.resolve();
+      }
+    }
+    jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: UnreachableClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    await expect(DBOSClient.create({ conductorKey: 'k', applicationName: 'a' })).rejects.toThrow(
+      'Not connected to Conductor',
+    );
+    expect(stopped).toBe(1);
+    // A lazy client does not try.
+    await (await DBOSClient.create({ conductorKey: 'k', applicationName: 'a', lazy: true })).destroy();
+    expect(stopped).toBe(2);
+  });
 });
 
 describe('enterprise-launch', () => {
@@ -136,6 +296,7 @@ describe('enterprise-launch', () => {
     }
     jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
       ConductorWebsocket: FakeConductor,
+      ConductorClient: class {},
       AutoUpgradePass: FakePass,
       ShardedSystemDatabase: class {},
       Suspend: class {},

@@ -234,6 +234,7 @@ describe('test-app-version', () => {
     // The executor ID is core's to assign; the Conductor client itself is not under test here.
     const load = jest.spyOn(enterprise, 'load').mockReturnValue({
       ConductorWebsocket: FakeConductor,
+      ConductorClient: class {} as unknown as enterprise.ConductorClientFactory,
       AutoUpgradePass: FakePass,
       ShardedSystemDatabase: class {} as unknown as enterprise.ShardedSystemDatabaseFactory,
       Suspend: class {} as unknown as enterprise.SuspendFactory,

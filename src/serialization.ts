@@ -473,10 +473,23 @@ export async function reviveResError(
   const parsed = await deserializeValue(serializedValue, serialization, serializer);
   // The portable form carries a language-neutral record rather than a serialized Error.
   if (serialization === DBOSPortableJSON.name()) {
-    const errdata = parsed as JsonWorkflowErrorData;
-    return new PortableWorkflowError(errdata.message, errdata.name, errdata.code, errdata.data);
+    return portableError(parsed as JsonWorkflowErrorData);
   }
   return deserializeErrorWithCause(parsed);
+}
+
+function portableError(errdata: JsonWorkflowErrorData): PortableWorkflowError {
+  return new PortableWorkflowError(errdata.message, errdata.name, errdata.code, errdata.data);
+}
+
+function isPortableErrorData(value: unknown): value is JsonWorkflowErrorData {
+  const record = value as Partial<JsonWorkflowErrorData> | null;
+  return (
+    typeof record === 'object' &&
+    record !== null &&
+    typeof record.name === 'string' &&
+    typeof record.message === 'string'
+  );
 }
 
 export async function deserializeResError(
@@ -515,7 +528,12 @@ export async function safeParsePositionalArgs(
 
 export async function safeParseError(serializer: DBOSSerializer, val: string, serialization: string | null) {
   try {
-    return await deserializeResError(val, serialization, serializer);
+    if (serialization === DBOSPortableJSON.name()) {
+      // Listed, not thrown. A value that is not an error's record is listed as stored.
+      const parsed = await deserializeValue(val, serialization, serializer);
+      return isPortableErrorData(parsed) ? portableError(parsed) : new Error(val);
+    }
+    return await reviveResError(val, serialization, serializer);
   } catch (e) {
     return new Error(val);
   }
