@@ -146,6 +146,58 @@ describe('enterprise-loader', () => {
     expect(load).not.toHaveBeenCalled();
   });
 
+  test('a conductorKey client checks workflow attributes before sending them', async () => {
+    const sent: unknown[] = [];
+    class RecordingClient {
+      checkConnection() {
+        return Promise.resolve();
+      }
+      stop() {
+        return Promise.resolve();
+      }
+      updateWorkflowAttributes(workflowID: string, attributes: unknown, options: unknown) {
+        sent.push([workflowID, attributes, options]);
+        return Promise.resolve();
+      }
+    }
+    jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: RecordingClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    const client = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
+    try {
+      // JSON.stringify throws on a BigInt, and writes an object of functions as {}.
+      await expect(client.updateWorkflowAttributes('wf', { count: 1n })).rejects.toThrow(
+        'Invalid workflow attributes: must be JSON-serializable',
+      );
+      await expect(client.updateWorkflowAttributes('wf', { run: () => 1 })).rejects.toThrow(
+        'Invalid workflow attributes: object has no JSON-serializable properties.',
+      );
+      await expect(client.updateWorkflowAttributes('wf', ['a'] as unknown as Record<string, unknown>)).rejects.toThrow(
+        'Invalid workflow attributes: must be a key-value object, got array.',
+      );
+      await expect(client.updateWorkflowAttributes('wf', null, { merge: true })).rejects.toThrow(
+        'Cannot merge null into workflow attributes',
+      );
+      expect(sent).toEqual([]);
+
+      await client.updateWorkflowAttributes('wf', { tier: 'gold' }, { merge: true, shardKey: 's' });
+      await client.updateWorkflowAttributes('wf', null);
+      expect(sent).toEqual([
+        ['wf', { tier: 'gold' }, { merge: true, shardKey: 's' }],
+        ['wf', null, { merge: false, shardKey: undefined }],
+      ]);
+    } finally {
+      await client.destroy();
+    }
+  });
+
   test('a conductorKey client that cannot connect is stopped', async () => {
     let stopped = 0;
     class UnreachableClient {

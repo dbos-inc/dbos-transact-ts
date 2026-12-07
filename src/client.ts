@@ -21,6 +21,7 @@ import {
   type WorkflowHandle,
   WorkflowSerializationFormat,
   type WorkflowStatus,
+  validateWorkflowAttributesUpdate,
 } from './workflow';
 import { buildEnqueueStatus, insertEnqueueStatus, type EnqueueWorkflowOptions } from './enqueue_options';
 import {
@@ -962,18 +963,17 @@ export class DBOSClient {
     attributes: Record<string, unknown> | null,
     options?: UpdateWorkflowAttributesOptions,
   ): Promise<void> {
+    const merge = options?.merge ?? false;
+    validateWorkflowAttributesUpdate(attributes, merge);
     const conductor = this.#conductor;
     if (conductor !== undefined) {
       return await clientStep('DBOSClient.updateWorkflowAttributes', () =>
-        conductor.updateWorkflowAttributes(workflowID, attributes, {
-          merge: options?.merge ?? false,
-          shardKey: options?.shardKey,
-        }),
+        conductor.updateWorkflowAttributes(workflowID, attributes, { merge, shardKey: options?.shardKey }),
       );
     }
     return await clientStep('DBOSClient.updateWorkflowAttributes', () =>
       bindShardKeys([[workflowID, options?.shardKey]], () =>
-        this.systemDatabase.updateWorkflowAttributes(workflowID, attributes, options?.merge ?? false),
+        this.systemDatabase.updateWorkflowAttributes(workflowID, attributes, merge),
       ),
     );
   }
