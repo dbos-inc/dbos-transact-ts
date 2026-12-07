@@ -65,13 +65,7 @@ import {
   DBOSUnexpectedStepError,
   DBOSExternalStoreNotConfiguredError,
 } from './error';
-import {
-  childWorkflowID,
-  functionIDGetIncrement,
-  getCurrentContextStore,
-  getNextWFID,
-  runWithAbortableDbRetries,
-} from './context';
+import { childWorkflowID, functionIDGetIncrement, getCurrentContextStore, getNextWFID } from './context';
 import * as enterprise from './enterprise';
 import { checkExternalStores, type ExternalObjectRef, type ExternalStore } from './external_storage';
 import { ARCHIVE_SHARDED_REFUSED, importArchivedWorkflow, type WorkflowArchive } from './workflow_archive';
@@ -169,15 +163,9 @@ async function awaitClientResult<R>(
   pollingIntervalMs?: number,
   timeoutSeconds?: number,
 ): Promise<R | null> {
-  const wait = () =>
-    bindShardKeys([[workflowID, shardKey]], () =>
-      sysdb.awaitWorkflowResult(workflowID, timeoutSeconds, undefined, undefined, pollingIntervalMs),
-    );
-  // Within a workflow, a connection error would be recorded, so there the wait outlasts the outage instead.
-  const res =
-    timeoutSeconds === undefined || DBOS.isWithinWorkflow()
-      ? await wait()
-      : await runWithAbortableDbRetries(timeoutSignal(timeoutSeconds * 1000), wait);
+  const res = await bindShardKeys([[workflowID, shardKey]], () =>
+    sysdb.awaitWorkflowResult(workflowID, timeoutSeconds, undefined, undefined, pollingIntervalMs),
+  );
   if (res === undefined) return null;
   if (res.cancelled) {
     throw new DBOSAwaitedWorkflowCancelledError(workflowID);
@@ -186,11 +174,6 @@ async function awaitClientResult<R>(
     throw new DBOSAwaitedWorkflowExceededMaxRecoveryAttempts(workflowID);
   }
   return await DBOSExecutor.reviveResultOrError<R>(res, sysdb.serializer);
-}
-
-// AbortSignal.timeout takes only a non-negative integer, and Node fires a timer above 2^31 - 1 at once.
-function timeoutSignal(ms: number): AbortSignal {
-  return AbortSignal.timeout(Math.min(Math.max(0, Math.ceil(ms)), 2 ** 31 - 1));
 }
 
 export class ClientHandle<R> implements WorkflowHandle<R> {
