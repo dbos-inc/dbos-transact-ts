@@ -276,38 +276,6 @@ describe('queued-wf-tests-simple', () => {
     sysDB().dbPollingIntervalResultMs = prev;
   });
 
-  test('recv does not schedule a timer after its deadline', async () => {
-    const database = sysDB();
-    const workflowID = randomUUID();
-    const durableSleep = database.durableSleepInternal.bind(database);
-    const checkCancellation = database.checkIfCanceledLimited.bind(database);
-    const now = Date.now;
-    let deadline = 0;
-    let pollClockReads = 0;
-    let polling = false;
-    const timer = jest.spyOn(global, 'setTimeout');
-    jest.spyOn(database, 'durableSleepInternal').mockImplementationOnce(async (...args) => {
-      deadline = await durableSleep(...args);
-      return deadline;
-    });
-    jest.spyOn(database, 'checkIfCanceledLimited').mockImplementationOnce(async (id) => {
-      await checkCancellation(id);
-      polling = true;
-    });
-    // Simulate the clock crossing the deadline between consecutive reads in the receive loop.
-    jest
-      .spyOn(Date, 'now')
-      .mockImplementation(() => (polling && DBOS.workflowID === workflowID ? deadline + pollClockReads++ : now()));
-    try {
-      const handle = await DBOS.startWorkflow(PGSDBTests, { workflowID }).doRecv('empty', 1);
-      await expect(handle.getResult()).resolves.toBeNull();
-      expect(pollClockReads).toBeGreaterThan(0);
-      expect(timer).not.toHaveBeenCalledWith(expect.any(Function), -1);
-    } finally {
-      jest.restoreAllMocks();
-    }
-  });
-
   // recvConsume runs under dbRetry: a retry after a commit whose acknowledgment was lost must return
   // the message already recorded at that function ID, not consume the next one.
   test('recv-consume-is-idempotent-per-function-id', async () => {

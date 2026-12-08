@@ -3945,11 +3945,10 @@ export class SystemDatabase {
         throw new DBOSNonExistentWorkflowError(`Workflow ${workflowID} does not exist`);
       }
 
-      const ct = Date.now();
-      if (finishTime && ct > finishTime) return undefined; // Time's up
+      const now = Date.now();
+      if (finishTime !== undefined && now >= finishTime) return undefined;
 
-      let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
-      poll = Math.min(pollIntervalMs, poll);
+      const poll = finishTime === undefined ? pollIntervalMs : Math.min(pollIntervalMs, finishTime - now);
       await sleepms(poll);
     }
   }
@@ -4519,11 +4518,10 @@ export class SystemDatabase {
           break;
         }
 
-        const ct = Date.now();
-        if (finishTime && ct > finishTime) break; // Time's up
+        const now = Date.now();
+        if (finishTime !== undefined && now >= finishTime) break;
 
-        let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
-        poll = Math.min(pollIntervalMs, poll);
+        const poll = finishTime === undefined ? pollIntervalMs : Math.min(pollIntervalMs, finishTime - now);
         const { promise, cancel } = cancellableSleep(poll);
 
         try {
