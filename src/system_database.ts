@@ -3946,9 +3946,9 @@ export class SystemDatabase {
       }
 
       const now = Date.now();
-      if (finishTime !== undefined && now >= finishTime) return undefined;
+      if (finishTime && now >= finishTime) return undefined;
 
-      const poll = finishTime === undefined ? pollIntervalMs : Math.min(pollIntervalMs, finishTime - now);
+      const poll = finishTime ? Math.min(pollIntervalMs, finishTime - now) : pollIntervalMs;
       await sleepms(poll);
     }
   }
@@ -4276,9 +4276,9 @@ export class SystemDatabase {
         if (initRecvRows.length !== 0) break;
 
         const now = Date.now();
-        if (finishTime !== undefined && now >= finishTime) break;
+        if (finishTime && now >= finishTime) break;
 
-        const poll = finishTime === undefined ? pollIntervalMs : Math.min(pollIntervalMs, finishTime - now);
+        const poll = finishTime ? Math.min(pollIntervalMs, finishTime - now) : pollIntervalMs;
         const { promise, cancel } = cancellableSleep(poll);
         try {
           await Promise.race([messagePromise, promise]);
@@ -4519,9 +4519,9 @@ export class SystemDatabase {
         }
 
         const now = Date.now();
-        if (finishTime !== undefined && now >= finishTime) break;
+        if (finishTime && now >= finishTime) break;
 
-        const poll = finishTime === undefined ? pollIntervalMs : Math.min(pollIntervalMs, finishTime - now);
+        const poll = finishTime ? Math.min(pollIntervalMs, finishTime - now) : pollIntervalMs;
         const { promise, cancel } = cancellableSleep(poll);
 
         try {
