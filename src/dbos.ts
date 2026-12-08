@@ -535,15 +535,15 @@ export function resolveStreamTimeoutMS(options: ReadStreamOptions): number | und
 export function resolveDelayEpochMS(options: number | SetWorkflowDelayOptions): number {
   if (typeof options === 'number') {
     if (options <= 0) throw new DBOSError('delaySeconds must be greater than 0');
-    return Date.now() + options * 1000;
+    return Math.round(Date.now() + options * 1000);
   }
   if (options.delayUntilEpochMS !== undefined) {
     if (options.delayUntilEpochMS <= 0) throw new DBOSError('delayUntilEpochMS must be greater than 0');
-    return options.delayUntilEpochMS;
+    return Math.round(options.delayUntilEpochMS);
   }
   if (options.delaySeconds !== undefined) {
     if (options.delaySeconds <= 0) throw new DBOSError('delaySeconds must be greater than 0');
-    return Date.now() + options.delaySeconds * 1000;
+    return Math.round(Date.now() + options.delaySeconds * 1000);
   }
   throw new DBOSError('SetWorkflowDelayOptions must specify either delaySeconds or delayUntilEpochMS');
 }

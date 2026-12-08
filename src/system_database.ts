@@ -4011,11 +4011,10 @@ export class SystemDatabase {
         throw new DBOSNonExistentWorkflowError(`Workflow ${workflowID} does not exist`);
       }
 
-      const ct = Date.now();
-      if (finishTime && ct > finishTime) return undefined; // Time's up
+      const now = Date.now();
+      if (finishTime && now >= finishTime) return undefined;
 
-      let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
-      poll = Math.min(pollIntervalMs, poll);
+      const poll = finishTime ? Math.min(pollIntervalMs, finishTime - now) : pollIntervalMs;
       await sleepms(poll);
     }
   }
@@ -4342,11 +4341,10 @@ export class SystemDatabase {
 
         if (initRecvRows.length !== 0) break;
 
-        const ct = Date.now();
-        if (finishTime && ct > finishTime) break; // Time's up
+        const now = Date.now();
+        if (finishTime && now >= finishTime) break;
 
-        let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
-        poll = Math.min(pollIntervalMs, poll);
+        const poll = finishTime ? Math.min(pollIntervalMs, finishTime - now) : pollIntervalMs;
         const { promise, cancel } = cancellableSleep(poll);
         try {
           await Promise.race([messagePromise, promise]);
@@ -4586,11 +4584,10 @@ export class SystemDatabase {
           break;
         }
 
-        const ct = Date.now();
-        if (finishTime && ct > finishTime) break; // Time's up
+        const now = Date.now();
+        if (finishTime && now >= finishTime) break;
 
-        let poll = finishTime ? finishTime - Date.now() : pollIntervalMs;
-        poll = Math.min(pollIntervalMs, poll);
+        const poll = finishTime ? Math.min(pollIntervalMs, finishTime - now) : pollIntervalMs;
         const { promise, cancel } = cancellableSleep(poll);
 
         try {

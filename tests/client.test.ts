@@ -195,6 +195,26 @@ describe('DBOSClient', () => {
     }
   });
 
+  test('checkConnection-probes-the-database', async () => {
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      await expect(client.checkConnection()).resolves.toBeUndefined();
+    } finally {
+      await client.destroy();
+    }
+
+    // Creating the client does not connect, so only checkConnection reports the database unreachable.
+    const unreachableUrl = new URL(systemDatabaseUrl);
+    unreachableUrl.hostname = '127.0.0.1';
+    unreachableUrl.port = '1';
+    const unreachable = await DBOSClient.create({ systemDatabaseUrl: unreachableUrl.toString() });
+    try {
+      await expect(unreachable.checkConnection()).rejects.toThrow();
+    } finally {
+      await unreachable.destroy();
+    }
+  });
+
   test('enqueue-records-authentication', async () => {
     await DBOS.launch();
     await registerTestQueue();
@@ -490,6 +510,23 @@ describe('DBOSClient', () => {
       await expect(client.retrieveWorkflow(handle.workflowID).getResult()).rejects.toThrow(
         DBOSAwaitedWorkflowExceededMaxRecoveryAttempts,
       );
+    } finally {
+      await client.destroy();
+    }
+  });
+
+  test('DBOSClient-getResult-timeout', async () => {
+    await DBOS.launch();
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      // The workflow waits for a message, so it cannot complete before the timeout.
+      const { workflowID } = await DBOS.startWorkflow(ClientTest).sendTest('timeout-topic');
+      const start = Date.now();
+      await expect(client.getResult(workflowID, { timeoutSeconds: 0.5, pollingIntervalMs: 50 })).resolves.toBeNull();
+      expect(Date.now() - start).toBeGreaterThanOrEqual(500);
+
+      await client.send(workflowID, 'hello', 'timeout-topic');
+      await expect(client.getResult(workflowID, 30)).resolves.toBe('hello');
     } finally {
       await client.destroy();
     }

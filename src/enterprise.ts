@@ -9,11 +9,12 @@ import type { Pool } from 'pg';
 import type { DBOSExecutor } from './dbos-executor';
 import { DBOSInitializationError } from './error';
 import type { ExternalObjectRef, ExternalStore } from './external_storage';
+import type { EnqueueWorkflowOptions } from './enqueue_options';
 import type { DBOSSerializer } from './serialization';
-import type { SystemDatabase } from './system_database';
+import type { DuplicationPolicy, SystemDatabase } from './system_database';
 import { GlobalLogger } from './telemetry/logs';
 import { globalParams } from './utils';
-import type { WorkflowSerializationFormat } from './workflow';
+import type { GetWorkflowsInput, StepInfo, WorkflowSerializationFormat, WorkflowStatus } from './workflow';
 import type { WorkflowArchive } from './workflow_archive';
 
 export const ENTERPRISE_PACKAGE = '@dbos-inc/dbos-enterprise';
@@ -39,6 +40,106 @@ export interface ConductorOptions {
 }
 
 export type ConductorFactory = new (executor: DBOSExecutor, options: ConductorOptions) => ConductorConnection;
+
+/** The Conductor connection of a DBOSClient created with a conductorKey. */
+export interface ConductorClient {
+  /** Disconnect, failing the requests still waiting for a reply. */
+  stop(): Promise<void>;
+  /** Connect on first use; throw unless connected within the connect timeout, or at once when Conductor refuses. */
+  checkConnection(): Promise<void>;
+  listWorkflows(input: GetWorkflowsInput): Promise<WorkflowStatus[]>;
+  getWorkflow(workflowID: string, shardKey?: string): Promise<WorkflowStatus | undefined>;
+  listWorkflowSteps(
+    workflowID: string,
+    options: { loadOutput: boolean; limit?: number; offset?: number; shardKey?: string },
+  ): Promise<StepInfo[] | undefined>;
+  /** The workflow's output once it succeeded, polling until it completes; throws what it threw. */
+  awaitWorkflowResult(workflowID: string, shardKey: string | undefined, pollingIntervalMs?: number): Promise<unknown>;
+  /** The ID of the first of these workflows to complete, each looked up under its shard key. */
+  awaitFirstWorkflowID(
+    workflowIDs: string[],
+    shardKeys: Map<string, string | undefined>,
+    pollingIntervalMs?: number,
+  ): Promise<string>;
+  /** Wait until every one of these workflows has completed. */
+  awaitWorkflowIDs(
+    workflowIDs: string[],
+    shardKeys: Map<string, string | undefined>,
+    pollingIntervalMs?: number,
+  ): Promise<void>;
+  cancelWorkflows(workflowIDs: string[], options: { cancelChildren: boolean; shardKey?: string }): Promise<void>;
+  deleteWorkflows(workflowIDs: string[], options: { deleteChildren: boolean; shardKey?: string }): Promise<void>;
+  resumeWorkflows(
+    workflowIDs: string[],
+    options: { queueName?: string; queuePartitionKey?: string; shardKey?: string },
+  ): Promise<void>;
+  forkWorkflow(
+    workflowID: string,
+    startStep: number,
+    options: {
+      newWorkflowID?: string;
+      applicationVersion?: string;
+      timeoutMS?: number;
+      queueName?: string;
+      queuePartitionKey?: string;
+      replacementChildren?: Record<string, string>;
+      shardKey?: string;
+    },
+  ): Promise<string>;
+  rewindWorkflow(
+    workflowID: string,
+    options: {
+      startStep?: number;
+      applicationVersion?: string;
+      queueName?: string;
+      queuePartitionKey?: string;
+      shardKey?: string;
+    },
+  ): Promise<void>;
+  /** Enqueue a workflow and return its ID, which is the holder's for a 'return-existing' deduplication. */
+  enqueue(
+    options: EnqueueWorkflowOptions & { duplicationPolicy?: DuplicationPolicy },
+    positionalArgs: unknown[],
+    namedArgs: Record<string, unknown> | undefined,
+    defaultSerialization: WorkflowSerializationFormat,
+    creator: { parentWorkflowID?: string; parentShardKey?: string; creatorXid: string },
+  ): Promise<string>;
+  send(
+    destinationID: string,
+    message: unknown,
+    topic: string | undefined,
+    idempotencyKey: string | undefined,
+    options: { serializationType?: WorkflowSerializationFormat; shardKey?: string },
+  ): Promise<void>;
+  /** The event's value, polling until it is set; null once the timeout passes. */
+  getEvent(
+    workflowID: string,
+    key: string,
+    timeoutSeconds: number,
+    options: { shardKey?: string; pollingIntervalMs?: number },
+  ): Promise<unknown>;
+  updateWorkflowAttributes(
+    workflowID: string,
+    attributes: Record<string, unknown> | null,
+    options: { merge: boolean; shardKey?: string },
+  ): Promise<void>;
+  /** Sent as given: the executor resolves and checks the delay. */
+  setWorkflowDelay(
+    workflowID: string,
+    options: { delaySeconds?: number; delayUntilEpochMS?: number; shardKey?: string },
+  ): Promise<void>;
+}
+
+export interface ConductorClientOptions {
+  appName: string;
+  conductorURL: string;
+  conductorKey: string;
+  /** What serializes the values the client sends, and decodes those it receives. */
+  serializer: DBOSSerializer;
+  logger: GlobalLogger;
+}
+
+export type ConductorClientFactory = new (options: ConductorClientOptions) => ConductorClient;
 
 /** One tick of auto-upgrade. */
 export interface AutoUpgradePass {
@@ -163,6 +264,7 @@ export type ArchivedWorkflowImporter = (
 /** What the @dbos-inc/dbos-enterprise module must export. */
 export interface Enterprise {
   ConductorWebsocket: ConductorFactory;
+  ConductorClient: ConductorClientFactory;
   AutoUpgradePass: AutoUpgradePassFactory;
   ShardedSystemDatabase: ShardedSystemDatabaseFactory;
   Suspend: SuspendFactory;
@@ -172,6 +274,7 @@ export interface Enterprise {
 }
 
 export const CONDUCTOR = 'Connecting to DBOS Conductor';
+export const CONDUCTOR_CLIENT = 'Creating a DBOSClient with a conductorKey';
 
 /** A Transact Enterprise feature. */
 export interface Feature {
@@ -431,6 +534,7 @@ export function load(feature: string = CONDUCTOR): Enterprise {
   }
   for (const name of [
     'ConductorWebsocket',
+    'ConductorClient',
     'AutoUpgradePass',
     'ShardedSystemDatabase',
     'Suspend',

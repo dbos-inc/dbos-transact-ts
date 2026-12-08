@@ -110,7 +110,7 @@ export async function buildEnqueueStatus(
   );
   const delayUntilEpochMS =
     options.delaySeconds !== undefined && options.delaySeconds > 0
-      ? Date.now() + options.delaySeconds * 1000
+      ? Math.round(Date.now() + options.delaySeconds * 1000)
       : undefined;
 
   return {
