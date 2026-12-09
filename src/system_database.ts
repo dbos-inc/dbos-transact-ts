@@ -5683,14 +5683,9 @@ export class SystemDatabase {
     addFilter('name', input.workflowName);
     addFilter('queue_name', input.queueName);
     addFilter('schedule_name', input.scheduleName);
-    // An empty list counts as unset, and an object ID only names an object together with its type.
-    const objectName = Array.isArray(input.objectName) && input.objectName.length === 0 ? undefined : input.objectName;
-    const objectID = Array.isArray(input.objectID) && input.objectID.length === 0 ? undefined : input.objectID;
-    if (objectID && !objectName) {
-      throw new DBOSError('Filtering workflows by objectID requires objectName');
-    }
-    addFilter('object_name', objectName);
-    addFilter('object_id', objectID);
+    // An empty list counts as unset.
+    addFilter('object_name', input.objectName?.length ? input.objectName : undefined);
+    addFilter('object_id', input.objectID?.length ? input.objectID : undefined);
 
     // A workflow ID is a global address, so an ID-keyed read is an identity read: it takes an
     // explicit filter but is never defaulted to this one. Otherwise unset scopes to this

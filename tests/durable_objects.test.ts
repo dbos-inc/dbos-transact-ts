@@ -401,9 +401,12 @@ describeUnlessSharded('durable object execution', () => {
     const listed = await DBOS.listWorkflows({ objectName: 'Agent', objectID: id });
     expect(listed.map((w) => w.workflowID).sort()).toEqual([handles[0].workflowID, handles[1].workflowID].sort());
     expect((await DBOS.listWorkflows({ objectName: ['Agent'], objectID: [id, `${id}-other`] })).length).toBe(3);
-    await expect(DBOS.listWorkflows({ objectID: id })).rejects.toThrow(/requires objectName/);
+    // An object ID alone matches objects of every type.
+    await SupportAgent.ref(id).hello();
+    const byID = await DBOS.listWorkflows({ objectID: id });
+    expect(byID.map((w) => w.objectName)).toEqual(['Agent', 'Agent', 'SupportAgent']);
     // An empty list counts as unset.
-    await expect(DBOS.listWorkflows({ objectName: [], objectID: id })).rejects.toThrow(/requires objectName/);
+    expect((await DBOS.listWorkflows({ objectName: [], objectID: id })).length).toBe(3);
     expect((await DBOS.listWorkflows({ objectName: 'Agent', objectID: [] })).length).toBeGreaterThanOrEqual(3);
   });
 

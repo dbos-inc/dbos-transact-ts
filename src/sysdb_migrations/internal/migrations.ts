@@ -1556,5 +1556,13 @@ $$ LANGUAGE plpgsql;`,
             ]),
       ],
     },
+    // Lists workflows by object ID alone, whatever the object's type.
+    {
+      name: '142_workflow_status_object_id_index',
+      online: true,
+      pg: [
+        `CREATE INDEX ${isCockroach ? '' : 'CONCURRENTLY'} IF NOT EXISTS "idx_workflow_status_object_id" ON "${schemaName}"."workflow_status" ("object_id", "created_at") INCLUDE ("application_name") WHERE "object_id" IS NOT NULL`,
+      ],
+    },
   ];
 }

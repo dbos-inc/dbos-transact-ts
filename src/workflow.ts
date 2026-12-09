@@ -235,7 +235,7 @@ export interface GetWorkflowsInput {
   shardKey?: string | string[]; // Retrieve workflows living under this shard key (or any of these keys). Requires a sharded system database.
   parentShardKey?: string | string[]; // Retrieve workflows whose parent lives under this shard key (or any of these keys). Requires a sharded system database.
   objectName?: string | string[]; // Retrieve workflows run on durable objects of this type (or any of these types).
-  objectID?: string | string[]; // Retrieve workflows run on the durable object with this ID (or any of these IDs). Requires objectName.
+  objectID?: string | string[]; // Retrieve workflows run on durable objects with this ID (or any of these IDs).
   limit?: number; // Return up to this many workflows IDs. IDs are ordered by workflow creation time.
   offset?: number; // Skip this many workflows IDs. IDs are ordered by workflow creation time.
   sortDesc?: boolean; // Sort the workflows in descending order by creation time (default ascending order).
