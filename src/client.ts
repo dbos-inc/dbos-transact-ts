@@ -491,9 +491,12 @@ export class DBOSClient {
       }
       return recorded.childWorkflowID!;
     }
+    // The child may land in another application's database, so its derived ID names the caller's application.
+    const appName = exec.systemDatabase.appName;
+    const derivedID = childWorkflowID(parentID, functionID, parentKey, options.shardKey);
     const resolved: ClientEnqueueOptions =
       options.workflowID === undefined
-        ? { ...options, workflowID: childWorkflowID(parentID, functionID, parentKey, options.shardKey) }
+        ? { ...options, workflowID: appName ? `${appName}:${derivedID}` : derivedID }
         : options;
     const startedAt = Date.now();
     let workflowID: string;

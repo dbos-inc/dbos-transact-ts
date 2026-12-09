@@ -240,8 +240,9 @@ describe('client-steps', () => {
     expect(steps.map((s) => s.error?.message ?? null)).toEqual(c.steps.map(() => (c.error ? thrown : null)));
 
     if (name === 'enqueue') {
-      // The enqueued workflow is a child of the calling workflow, with a child's ID, and the step names it.
-      const childID = `${handle.workflowID}-0`;
+      // The enqueued workflow is a child of the calling workflow, with a child's ID under the caller's
+      // application name, and the step names it.
+      const childID = `${config.name}:${handle.workflowID}-0`;
       expect((await client.listWorkflows({ parentWorkflowID: handle.workflowID })).map((w) => w.workflowID)).toEqual([
         childID,
       ]);
@@ -320,7 +321,7 @@ describe('client-steps', () => {
       return child.workflowID;
     };
     const handle = await DBOS.startWorkflow(returningWorkflow)(t);
-    const childID = `${handle.workflowID}-0`;
+    const childID = `${config.name}:${handle.workflowID}-0`;
     expect(await handle.getResult()).toBe(childID);
     expect(inserts).toHaveBeenCalledTimes(1);
     expect((await stepsOf(handle.workflowID)).map((s) => [s.name, s.childWorkflowID])).toEqual([
