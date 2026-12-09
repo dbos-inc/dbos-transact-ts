@@ -2,6 +2,8 @@ import { randomUUID } from 'crypto';
 import { Client } from 'pg';
 import { DBOS, DBOSClient, StatusString } from '../src';
 import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
+import { sendIdempotencyKey } from '../src/context';
+import * as enterprise from '../src/enterprise';
 import { buildEnqueueStatus, insertEnqueueStatus } from '../src/enqueue_options';
 import { DBOSJSON } from '../src/serialization';
 import { SystemDatabase } from '../src/system_database';
@@ -396,6 +398,157 @@ describe('client-steps', () => {
     await expect(insertEnqueueStatus(sysdb, status, options, randomUUID())).rejects.toBeInstanceOf(
       DBOSWorkflowIDInUseError,
     );
+  });
+
+  // The message IDs stored for a destination.
+  const messageUUIDs = async (destinationID: string) => {
+    const db = new Client({ connectionString: config.systemDatabaseUrl });
+    await db.connect();
+    try {
+      const rows = await db.query<{ message_uuid: string }>(
+        'SELECT message_uuid FROM dbos.notifications WHERE destination_uuid = $1',
+        [destinationID],
+      );
+      return rows.rows.map((r) => r.message_uuid);
+    } finally {
+      await db.end();
+    }
+  };
+  const shardKeyOf = async (workflowID: string) => (await DBOS.getWorkflowStatus(workflowID))?.shardKey;
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  test('a client send key names the sender, with its shard key when it has one, and the step', () => {
+    expect(sendIdempotencyKey('order-123', undefined, 2)).toBe('order-123::2::0');
+    expect(sendIdempotencyKey('order-123', 'eu-w1', 2)).toBe('5:eu-w1:order-123::2::0');
+    // The length counts code points, not UTF-16 units.
+    expect(sendIdempotencyKey('order-123', 'é😀', 2)).toBe('2:é😀:order-123::2::0');
+  });
+
+  test('a client send from a workflow stores a key derived from its step; a caller key wins', async () => {
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    let current: { appName?: string; callerKey?: string; destinationKey?: string } = {};
+    call = async (targets) => {
+      await aStep();
+      const named = jest.replaceProperty(sysdb, 'appName', current.appName);
+      try {
+        await client.send(targets.workflowID, 'message', undefined, current.callerKey, {
+          shardKey: current.destinationKey,
+        });
+      } finally {
+        named.restore();
+      }
+    };
+    const sendFrom = async (appName: string | undefined, callerKey?: string) => {
+      const t = await newTargets();
+      current = { appName, callerKey, destinationKey: await shardKeyOf(t.workflowID) };
+      const handle = await DBOS.startWorkflow(callingWorkflow)(t);
+      expect(await handle.getResult()).toBeNull();
+      expect((await stepsOf(handle.workflowID)).map((s) => [s.functionID, s.name])).toEqual([
+        [0, 'csStep'],
+        [1, 'DBOSClient.send'],
+      ]);
+      const senderKey = await shardKeyOf(handle.workflowID);
+      const sender =
+        senderKey === undefined ? handle.workflowID : `${[...senderKey].length}:${senderKey}:${handle.workflowID}`;
+      return { sender, destination: t.workflowID, stored: await messageUUIDs(t.workflowID) };
+    };
+
+    let sent = await sendFrom('billing');
+    expect(sent.stored).toEqual([`billing:${sent.sender}::1::0::${sent.destination}`]);
+    for (const nameless of [undefined, '']) {
+      sent = await sendFrom(nameless);
+      expect(sent.stored).toEqual([`${sent.sender}::1::0::${sent.destination}`]);
+    }
+
+    const callerKey = `caller-${randomUUID()}`;
+    sent = await sendFrom('billing', callerKey);
+    expect(sent.stored).toEqual([`${callerKey}::${sent.destination}`]);
+  });
+
+  test('a client send whose step runs again after a crash delivers its message once', async () => {
+    const t = await newTargets();
+    const destinationKey = await shardKeyOf(t.workflowID);
+    const sends = jest.spyOn(clientSysdb(), 'sendDirect');
+    call = (targets) => client.send(targets.workflowID, 'message', undefined, undefined, { shardKey: destinationKey });
+    const handle = await DBOS.startWorkflow(callingWorkflow)(t);
+    expect(await handle.getResult()).toBeNull();
+
+    // The message committed, then the process died before the step was recorded.
+    const db = new Client({ connectionString: config.systemDatabaseUrl });
+    await db.connect();
+    try {
+      await db.query('DELETE FROM dbos.operation_outputs WHERE workflow_uuid = $1', [handle.workflowID]);
+    } finally {
+      await db.end();
+    }
+    expect(await replay(handle.workflowID)).toBeNull();
+    expect(sends).toHaveBeenCalledTimes(2);
+    expect((await stepsOf(handle.workflowID)).map((s) => s.name)).toEqual(['DBOSClient.send']);
+    expect((await messageUUIDs(t.workflowID)).length).toBe(1);
+  });
+
+  test('a client send through Conductor from a workflow is handed the derived key', async () => {
+    const sent: (string | undefined)[] = [];
+    class RecordingClient {
+      checkConnection() {
+        return Promise.resolve();
+      }
+      stop() {
+        return Promise.resolve();
+      }
+      send(_destinationID: string, _message: unknown, _topic: string | undefined, idempotencyKey: string | undefined) {
+        sent.push(idempotencyKey);
+        return Promise.resolve();
+      }
+    }
+    const loader = jest.replaceProperty(enterprise.enterpriseLoader, 'override', () => ({
+      ConductorWebsocket: class {},
+      ConductorClient: RecordingClient,
+      AutoUpgradePass: class {},
+      ShardedSystemDatabase: class {},
+      Suspend: class {},
+      ExternalStorage: class {},
+      Archiver: class {},
+      importArchivedWorkflow: () => Promise.resolve(),
+    }));
+    const viaConductor = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
+    loader.restore();
+    try {
+      const callerKey = `caller-${randomUUID()}`;
+      call = async (targets) => {
+        await viaConductor.send(targets.workflowID, 'message');
+        await viaConductor.send(targets.workflowID, 'message', undefined, callerKey);
+      };
+      const handle = await DBOS.startWorkflow(callingWorkflow)(await newTargets());
+      expect(await handle.getResult()).toBeNull();
+      const appName = DBOSExecutor.globalInstance!.systemDatabase.appName;
+      const senderKey = await shardKeyOf(handle.workflowID);
+      const derived = `${appName ? `${appName}:` : ''}${sendIdempotencyKey(handle.workflowID, senderKey, 0)}`;
+      expect(sent).toEqual([derived, callerKey]);
+
+      // Outside a workflow body the client derives no key.
+      await viaConductor.send('destination', 'message');
+      expect(sent[2]).toBeUndefined();
+    } finally {
+      await viaConductor.destroy();
+    }
+  });
+
+  test('a client send outside a workflow body keeps a random message ID', async () => {
+    const t = await newTargets();
+    const shardKey = await shardKeyOf(t.workflowID);
+    await client.send(t.workflowID, 'message', undefined, undefined, { shardKey });
+    await client.send(t.workflowID, 'message', undefined, undefined, { shardKey });
+    // A send from a step is no step of its own, and derives no key either.
+    stepCall = (targets) => client.send(targets.workflowID, 'message', undefined, undefined, { shardKey });
+    const stepped = await DBOS.startWorkflow(steppingWorkflow)(t);
+    await stepped.getResult();
+    const key = `caller-${randomUUID()}`;
+    await client.send(t.workflowID, 'message', undefined, key, { shardKey });
+    const stored = await messageUUIDs(t.workflowID);
+    expect(stored.length).toBe(4);
+    expect(stored.filter((u) => UUID.test(u)).length).toBe(3);
+    expect(stored).toContain(`${key}::${t.workflowID}`);
   });
 
   test('forkWorkflow from a workflow takes the assigned ID before its step', async () => {

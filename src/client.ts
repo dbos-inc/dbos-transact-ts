@@ -65,7 +65,13 @@ import {
   DBOSUnexpectedStepError,
   DBOSExternalStoreNotConfiguredError,
 } from './error';
-import { childWorkflowID, functionIDGetIncrement, getCurrentContextStore, getNextWFID } from './context';
+import {
+  childWorkflowID,
+  functionIDGetIncrement,
+  getCurrentContextStore,
+  getNextWFID,
+  sendIdempotencyKey,
+} from './context';
 import * as enterprise from './enterprise';
 import { checkExternalStores, type ExternalObjectRef, type ExternalStore } from './external_storage';
 import { ARCHIVE_SHARDED_REFUSED, importArchivedWorkflow, type WorkflowArchive } from './workflow_archive';
@@ -85,8 +91,8 @@ import { validateCrontab, validateTimezone } from './scheduler/crontab';
 import { logQueue, RegisterQueueOptions, WorkflowQueue } from './wfqueue';
 
 /** Run a client call as a step of the calling workflow when made from its body; anywhere else, run it directly. */
-function clientStep<T>(name: string, fn: () => Promise<T>): Promise<T> {
-  return DBOS.isInWorkflow() ? runInternalStep(fn, name) : fn();
+function clientStep<T>(name: string, fn: () => Promise<T>, functionID?: number): Promise<T> {
+  return DBOS.isInWorkflow() ? runInternalStep(fn, name, undefined, functionID) : fn();
 }
 
 /** A clientStep that retries transient database errors within a workflow, steps included, where a recorded error recurs on every replay. */
@@ -758,7 +764,18 @@ export class DBOSClient {
     idempotencyKey?: string,
     options?: ClientSendOptions,
   ): Promise<void> {
-    await clientStep('DBOSClient.send', async () => {
+    let functionID: number | undefined;
+    if (DBOS.isInWorkflow()) {
+      // A send without a key takes one from its step, so running the step again sends nothing new.
+      const pctx = getCurrentContextStore()!;
+      functionID = functionIDGetIncrement();
+      if (!idempotencyKey) {
+        const appName = DBOSExecutor.globalInstance!.systemDatabase.appName;
+        const key = sendIdempotencyKey(pctx.workflowId!, pctx.shardKey, functionID);
+        idempotencyKey = appName ? `${appName}:${key}` : key;
+      }
+    }
+    const deliver = async () => {
       if (this.#conductor !== undefined) {
         await this.#conductor.send(destinationID, message, topic, idempotencyKey, {
           serializationType: options?.serializationType,
@@ -776,7 +793,8 @@ export class DBOSClient {
         undefined,
         options?.shardKey,
       );
-    });
+    };
+    await clientStep('DBOSClient.send', deliver, functionID);
   }
 
   #externalStorageOrThrow(): enterprise.ExternalStorage {

@@ -73,6 +73,12 @@ export function childWorkflowID(
   return `${[...parentKey].length}:${parentKey}:${base}`;
 }
 
+/** The idempotency key a send derives from its step: the sender's ID, with its shard key when it has one. */
+export function sendIdempotencyKey(workflowID: string, shardKey: string | undefined, functionID: number): string {
+  const sender = shardKey === undefined ? workflowID : `${[...shardKey].length}:${shardKey}:${workflowID}`;
+  return `${sender}::${functionID}::0`;
+}
+
 /** The shard key the next workflow started from this context runs under, as set by DBOS.withShardKey. */
 export function nextWorkflowShardKey(ctx: DBOSLocalCtx | undefined): string | undefined {
   return ctx?.shardKeyForNextWorkflow;
