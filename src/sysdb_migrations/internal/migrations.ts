@@ -1424,12 +1424,12 @@ $$ LANGUAGE plpgsql;`,
         `ALTER TABLE "${schemaName}"."workflow_schedules" ADD COLUMN IF NOT EXISTS "queue_partition_key" TEXT DEFAULT NULL`,
       ],
     },
-    // Lists one durable object's workflows; ordinary workflows add no entries.
+    // Lists one type of durable object's workflows by date; ordinary workflows add no entries.
     {
       name: '140_workflow_status_object_index',
       online: true,
       pg: [
-        `CREATE INDEX ${isCockroach ? '' : 'CONCURRENTLY'} IF NOT EXISTS "idx_workflow_status_object" ON "${schemaName}"."workflow_status" ("object_name", "object_id", "created_at") INCLUDE ("application_name") WHERE "object_name" IS NOT NULL`,
+        `CREATE INDEX ${isCockroach ? '' : 'CONCURRENTLY'} IF NOT EXISTS "idx_workflow_status_object" ON "${schemaName}"."workflow_status" ("object_name", "created_at") INCLUDE ("application_name") WHERE "object_name" IS NOT NULL`,
       ],
     },
     // enqueue_workflow gains object_name and object_id; drop the old signature so no ambiguous overload remains.
@@ -1556,7 +1556,7 @@ $$ LANGUAGE plpgsql;`,
             ]),
       ],
     },
-    // Lists workflows by object ID alone, whatever the object's type.
+    // Lists workflows by object ID, with or without the object's type.
     {
       name: '142_workflow_status_object_id_index',
       online: true,
