@@ -1004,6 +1004,11 @@ export class DBOS {
 
     if (executor.conductor) {
       executor.conductor.start();
+    } else if (!options?.conductorKey && !globalParams.dbosCloud) {
+      // The app's Conductor page shows how to connect it.
+      executor.logger.info(
+        `To view and manage workflows, connect to DBOS Conductor at: https://console.dbos.dev/conductor/applications/${encodeURIComponent(config.name)}`,
+      );
     }
 
     // Start the auto-upgrade loop if any workflow takes part.
