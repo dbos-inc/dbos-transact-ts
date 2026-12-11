@@ -11,7 +11,6 @@ import {
   UntypedAsyncFunction,
 } from './decorators';
 import { DurableObject, objectSerialization } from './durable_object';
-import { isPartitionedQueue, type WorkflowQueue } from './wfqueue';
 import { DBOSError, DBOSQueueDuplicatedError, getDBOSErrorCode, QueueDedupIDDuplicated } from './error';
 import { validateObjectOptions } from './enqueue_options';
 import { serializeArgs, serializeFunctionInputOutput } from './serialization';
@@ -147,15 +146,6 @@ function rejectConflictingOptions(params: StartWorkflowParams | undefined, rejec
 
 // The action a debounce caller should take after a bounce attempt.
 type BounceAction = 'return' | 'enqueue' | 'raise' | 'retry';
-
-/** Refuse a partitioned queue with no partition key: its runs would never dequeue. */
-function refusePartitionedQueueWithoutKey(queue: WorkflowQueue | null, identity: DebounceIdentity): void {
-  if (queue && identity.queuePartitionKey === undefined && isPartitionedQueue(queue)) {
-    throw new DBOSError(
-      `Queue '${queue.name}' is partitioned, so a debounced workflow on it needs a queuePartitionKey`,
-    );
-  }
-}
 
 /**
  * Decide what a debounce caller should do after a bounce attempt.
@@ -296,16 +286,10 @@ export class Debouncer<Args extends unknown[], Return> {
         applicationName: targetApp,
         ...identity,
       };
-      // The queue check reads the database, so it runs inside the bounce's recorded step.
-      const result = await runTransactionalInternalStep<DebounceResult>(async (client) => {
-        const record = await exec.systemDatabase.getQueue(queueName, client);
-        if (record?.partitionQueue && identity.queuePartitionKey === undefined) {
-          throw new DBOSError(
-            `Queue '${queueName}' is partitioned, so a debounced workflow on it needs a queuePartitionKey`,
-          );
-        }
-        return exec.systemDatabase.debounceDelayedWorkflow(bounceParams, client);
-      }, 'DBOS.debounceDelayedWorkflow');
+      const result = await runTransactionalInternalStep<DebounceResult>(
+        (client) => exec.systemDatabase.debounceDelayedWorkflow(bounceParams, client),
+        'DBOS.debounceDelayedWorkflow',
+      );
 
       const action = classifyBounce(result, this.cfg.workflowName, rowClassName, targetApp);
       if (action === 'return') {
@@ -395,8 +379,6 @@ export class DebouncerClient {
     rejectConflictingOptions(this.cfg.startWorkflowParams);
 
     const queueName = this.cfg.startWorkflowParams?.queueName ?? INTERNAL_QUEUE_NAME;
-    // A queue this database does not know is left to the enqueue.
-    refusePartitionedQueueWithoutKey(await this.client.retrieveQueue(queueName), this.identity);
     const deduplicationID = debounceDeduplicationID(
       this.cfg.workflowClassName,
       this.cfg.workflowName,

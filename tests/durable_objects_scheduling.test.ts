@@ -261,7 +261,7 @@ describeUnlessSharded('durable object schedules and debouncing', () => {
   });
 
   test('debounces on a partitioned queue', async () => {
-    const on = (partition?: string, queueName: string = mailbox) =>
+    const on = (partition: string, queueName: string = mailbox) =>
       new Debouncer({
         workflow: partitioned,
         startWorkflowParams: { queueName, enqueueOptions: { queuePartitionKey: partition } },
@@ -276,16 +276,13 @@ describeUnlessSharded('durable object schedules and debouncing', () => {
     expect((await a1.getStatus())?.queuePartitionKey).toBe('a');
     expect((await b1.getStatus())?.queuePartitionKey).toBe('b');
 
-    // A partitioned queue needs a key, in-process and through the client.
-    await expect(on(undefined).debounce('k', 2000, 4)).rejects.toThrow(/is partitioned/);
     const client = await DBOSClient.create({ systemDatabaseUrl: config.systemDatabaseUrl! });
     try {
-      const clientOn = (partition?: string) =>
+      const clientOn = (partition: string) =>
         new DebouncerClient(client, {
           workflowName: 'partitionedDebounced',
           startWorkflowParams: { queueName: mailbox, enqueueOptions: { queuePartitionKey: partition } },
         });
-      await expect(clientOn(undefined).debounce('k', 2000, 4)).rejects.toThrow(/is partitioned/);
       const c1 = await clientOn('a').debounce('kc', 2000, 5);
       const c2 = await clientOn('a').debounce('kc', 2000, 6);
       expect(c2.workflowID).toBe(c1.workflowID);
