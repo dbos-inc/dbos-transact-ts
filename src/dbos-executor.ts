@@ -694,16 +694,26 @@ export class DBOSExecutor {
     let serializationType =
       wInfo?.workflowConfig?.serialization ??
       (objectTarget ? objectSerialization(objectTarget.constructor) : undefined);
-    const funcArgs = await serializeFunctionInputOutput(
-      serializationType === 'portable' ? ({ positionalArgs: args } as JsonWorkflowArgs) : args,
-      [wfname, '<arguments>'],
-      this.serializer,
-      serializationType,
-    );
-    args =
-      serializationType === 'portable'
-        ? ((funcArgs.deserialized as JsonWorkflowArgs).positionalArgs! as T)
-        : (funcArgs.deserialized as T);
+    let input: string | null;
+    let inputSerialization: string | null;
+    if (params.dequeuedStatus) {
+      // Decoded from the row, as a replay sees them: re-encoding them in the flag's format would change them.
+      input = params.dequeuedStatus.input;
+      inputSerialization = params.dequeuedStatus.serialization;
+    } else {
+      const funcArgs = await serializeFunctionInputOutput(
+        serializationType === 'portable' ? ({ positionalArgs: args } as JsonWorkflowArgs) : args,
+        [wfname, '<arguments>'],
+        this.serializer,
+        serializationType,
+      );
+      args =
+        serializationType === 'portable'
+          ? ((funcArgs.deserialized as JsonWorkflowArgs).positionalArgs! as T)
+          : (funcArgs.deserialized as T);
+      input = funcArgs.stringified;
+      inputSerialization = funcArgs.sername;
+    }
 
     const delaySeconds = params.enqueueOptions?.delaySeconds;
     let delayUntilEpochMS =
@@ -746,12 +756,12 @@ export class DBOSExecutor {
       applicationID: globalParams.appID,
       timeoutMS: timeoutMS,
       deadlineEpochMS: deadlineEpochMS,
-      input: funcArgs.stringified,
+      input,
       deduplicationID: params.enqueueOptions?.deduplicationID,
       priority: priority ?? 0,
       queuePartitionKey: params.enqueueOptions?.queuePartitionKey,
       parentWorkflowID: callerID,
-      serialization: funcArgs.sername,
+      serialization: inputSerialization,
       delayUntilEpochMS,
       attributes: params.workflowAttributes,
       debounceDeadlineEpochMS,

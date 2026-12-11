@@ -257,6 +257,11 @@ class PortableBox extends DurableObject {
   async putNative(value: number): Promise<number> {
     return Promise.resolve(value);
   }
+
+  @DBOS.workflow()
+  async isDate(value: unknown): Promise<boolean> {
+    return Promise.resolve(value instanceof Date);
+  }
 }
 
 // A subclass inherits its registered base's format unless it sets its own.
@@ -622,6 +627,22 @@ describeUnlessSharded('durable object execution', () => {
     await expect(PortableBox.ref(id('refs')).state.set('peer', PortableBox.ref(id('direct')))).rejects.toThrow(
       /pass the object ID/,
     );
+  });
+
+  test('a dequeued run keeps the arguments its row stores, whatever the flag', async () => {
+    // Stored natively, as a client or a schedule writes it, on a portable object.
+    const client = await DBOSClient.create({ systemDatabaseUrl: config.systemDatabaseUrl! });
+    try {
+      const handle = await client.enqueue(
+        { workflowName: 'isDate', queueName: plain, objectName: 'PortableBox', objectID: `date-${randomUUID()}` },
+        new Date(),
+      );
+      expect(await handle.getResult()).toBe(true);
+      const row = await DBOSExecutor.globalInstance!.systemDatabase.getWorkflowStatus(handle.workflowID);
+      expect(row?.serialization).not.toBe('portable_json');
+    } finally {
+      await client.destroy();
+    }
   });
 
   test('portable serialization refuses refs', async () => {
