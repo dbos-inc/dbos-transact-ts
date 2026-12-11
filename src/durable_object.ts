@@ -11,6 +11,7 @@ import type { WorkflowConfig, WorkflowSerializationFormat } from './workflow';
 /** The registered identity of a durable object type. */
 export interface DurableObjectInfo {
   readonly name: string;
+  readonly serialization?: WorkflowSerializationFormat;
 }
 
 // Types registered by DBOS.registerDurableObject or @DBOS.durableObject, by class and by name.
@@ -38,6 +39,8 @@ export interface DurableObjectConfig<T extends DurableObject> {
   workflows?: { [K in AsyncMethodKeys<T>]?: WorkflowConfig };
   /** Methods to register as steps, with their configuration. */
   steps?: { [K in AsyncMethodKeys<T>]?: StepConfig & { name?: string } };
+  /** How its workflows and state are serialized when they name no format; a subclass inherits it. */
+  serialization?: WorkflowSerializationFormat;
 }
 
 /** Options for writing durable object state. */
@@ -60,10 +63,16 @@ function checkKey(key: unknown): asserts key is string {
  * Inside a workflow, every operation is a step, so reads replay their recorded values.
  */
 export class DurableObjectState {
+  // The object's format, for a write that names none.
+  readonly #serialization: WorkflowSerializationFormat;
+
   constructor(
     readonly objectName: string,
     readonly objectID: string,
-  ) {}
+    serialization?: WorkflowSerializationFormat,
+  ) {
+    this.#serialization = serialization;
+  }
 
   /** The value stored under `key`, or `defaultValue` (else undefined) if none is. */
   get<T>(key: string): Promise<T | undefined>;
@@ -101,7 +110,7 @@ export class DurableObjectState {
   /** Store `value` under `key`. */
   async set<T>(key: string, value: T, options?: DurableObjectStateOptions): Promise<void> {
     checkKey(key);
-    await this.#write('set', { [key]: value }, undefined, false, options?.serializationType);
+    await this.#write('set', { [key]: value }, undefined, false, options?.serializationType ?? this.#serialization);
   }
 
   /** Store every value in one transaction, so readers see all of them or none. */
@@ -110,7 +119,7 @@ export class DurableObjectState {
       throw new DBOSError('setMany takes an object of keys and values');
     }
     Object.keys(values).forEach(checkKey);
-    await this.#write('setMany', { ...values }, undefined, false, options?.serializationType);
+    await this.#write('setMany', { ...values }, undefined, false, options?.serializationType ?? this.#serialization);
   }
 
   /** Remove the value stored under `key`, if any. */
@@ -233,7 +242,7 @@ export abstract class DurableObject {
 
   /** This object's key/value state. */
   get state(): DurableObjectState {
-    this.#state ??= new DurableObjectState(this.#objectName, this.#objectID);
+    this.#state ??= new DurableObjectState(this.#objectName, this.#objectID, objectSerialization(this.constructor));
     return this.#state;
   }
 
@@ -263,8 +272,21 @@ export function registeredDurableObjectNames(): string[] {
   return [...objectClassesByName.keys()];
 }
 
-export function recordDurableObject(cls: DurableObjectClass, name: string): void {
-  objectInfoByClass.set(cls, { name });
+/** The format a durable object type, or its nearest registered base, sets; undefined if none does. */
+export function objectSerialization(cls: object): WorkflowSerializationFormat {
+  for (let c: object | null = cls; c && c !== DurableObject; c = Object.getPrototypeOf(c) as object | null) {
+    const serialization = objectInfoByClass.get(c)?.serialization;
+    if (serialization !== undefined) return serialization;
+  }
+  return undefined;
+}
+
+export function recordDurableObject(
+  cls: DurableObjectClass,
+  name: string,
+  serialization?: WorkflowSerializationFormat,
+): void {
+  objectInfoByClass.set(cls, { name, serialization });
   objectClassesByName.set(name, cls);
 }
 

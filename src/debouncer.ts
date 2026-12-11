@@ -10,7 +10,7 @@ import {
   getRegisteredFunctionClassName,
   UntypedAsyncFunction,
 } from './decorators';
-import { DurableObject } from './durable_object';
+import { DurableObject, objectSerialization } from './durable_object';
 import { isPartitionedQueue, type WorkflowQueue } from './wfqueue';
 import { DBOSError, DBOSQueueDuplicatedError, getDBOSErrorCode, QueueDedupIDDuplicated } from './error';
 import { validateObjectOptions } from './enqueue_options';
@@ -269,7 +269,9 @@ export class Debouncer<Args extends unknown[], Return> {
       throw new DBOSError(`Invalid workflow name provided to debouncer: ${this.cfg.workflowName}`);
     }
     const func = methReg.registeredFunction as UntypedAsyncFunction;
-    const serializationType = methReg.workflowConfig?.serialization;
+    const serializationType =
+      methReg.workflowConfig?.serialization ??
+      (this.target instanceof DurableObject ? objectSerialization(this.target.constructor) : undefined);
     // One owner for the whole operation: the bounce scope, the conflict check, and the fresh enqueue must agree.
     const targetApp = this.cfg.applicationName ?? exec.systemDatabase.appName;
 

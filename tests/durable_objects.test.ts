@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
-import { ConfiguredInstance, DBOS, DBOSClient, DBOSConfig, DurableObject, StatusString } from '../src';
+import { ConfiguredInstance, DBOS, DBOSClient, DBOSConfig, Debouncer, DurableObject, StatusString } from '../src';
+import { DBOSJSON } from '../src/serialization';
 import { DBOSExecutor } from '../src/dbos-executor';
 import { getClientConfig } from '../src/utils';
 import { getFunctionRegistration } from '../src/decorators';
@@ -130,6 +131,9 @@ describe('durable object registration', () => {
       /extending DurableObject/,
     );
     expect(() => DBOS.registerDurableObject(Again, { name: '' })).toThrow(/non-empty string/);
+    expect(() => DBOS.registerDurableObject(Again, { name: 'BadFlag', serialization: 'xml' as never })).toThrow(
+      /invalid serialization "xml"/,
+    );
 
     class Listing extends DurableObject {
       async a(): Promise<void> {}
@@ -238,6 +242,32 @@ class Store extends DurableObject {
     return Object.keys(await this.state.getMany(keys));
   }
 }
+
+// Workflows and state serialized as their object type sets, unless a method or write names its own.
+@DBOS.durableObject('PortableBox', { serialization: 'portable' })
+class PortableBox extends DurableObject {
+  @DBOS.workflow()
+  async put(value: number): Promise<number> {
+    await this.state.set('v', value);
+    await this.state.set('n', value, { serializationType: 'native' });
+    return value;
+  }
+
+  @DBOS.workflow({ serialization: 'native' })
+  async putNative(value: number): Promise<number> {
+    return Promise.resolve(value);
+  }
+}
+
+// A subclass inherits its registered base's format unless it sets its own.
+@DBOS.durableObject('PortableChild')
+class PortableChild extends PortableBox {}
+
+@DBOS.durableObject('NativeChild', { serialization: 'native' })
+class NativeChild extends PortableBox {}
+
+// eslint-disable-next-line @typescript-eslint/unbound-method
+const portablePut = PortableBox.prototype.put;
 
 // Refs passed around as arguments, results, step outputs and state values.
 @DBOS.durableObject('Peer')
@@ -529,6 +559,69 @@ describeUnlessSharded('durable object execution', () => {
     const handle = await DBOS.startWorkflow(Peer.ref('sender2'), { queueName: plain }).relay(peer);
     expect((await handle.getResult()).equals(peer)).toBe(true);
     expect(((await (await redispatchWorkflowById(wfid)).getResult()) as Peer).equals(peer)).toBe(true);
+  });
+
+  test('an object type sets the serialization of its workflows and state', async () => {
+    const run = `ser-${randomUUID()}`;
+    const id = (name: string) => `${run}-${name}`;
+    expect(await PortableBox.ref(id('direct')).put(1)).toBe(1);
+    const queued = await DBOS.startWorkflow(PortableBox.ref(id('queued')), { queueName: plain }).put(2);
+    expect(await queued.getResult()).toBe(2);
+    expect(await PortableBox.ref(id('own-flag')).putNative(3)).toBe(3);
+    expect(await PortableChild.ref(id('child')).put(4)).toBe(4);
+    expect(await NativeChild.ref(id('native-child')).put(5)).toBe(5);
+    const debouncer = new Debouncer({
+      workflow: portablePut,
+      target: PortableBox.ref(id('debounced')),
+      startWorkflowParams: { queueName: plain },
+    });
+    expect(await (await debouncer.debounce('k', 100, 6)).getResult()).toBe(6);
+    const prepared = await prepareEnqueuedWorkflow(portablePut, [7], {
+      queueName: plain,
+      workflowID: id('batch'),
+      target: PortableBox.ref(id('batch')),
+    });
+    expect(prepared.serialization).toBe('portable_json');
+    // Outside a workflow too, a write takes the object's format.
+    await PortableBox.ref(id('outside')).state.set('v', 8);
+
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const formats = async (table: string, column: string) =>
+      Object.fromEntries(
+        (
+          await sysdb.pool.query<{ k: string; serialization: string }>(
+            `SELECT ${column} AS k, serialization FROM "${sysdb.schemaName}".${table} WHERE object_id LIKE $1`,
+            [`${run}-%`],
+          )
+        ).rows.map((r) => [r.k.replace(`${run}-`, ''), r.serialization]),
+      );
+    const native = DBOSJSON.name();
+    expect(await formats('workflow_status', 'object_id')).toEqual({
+      direct: 'portable_json',
+      queued: 'portable_json',
+      'own-flag': native,
+      child: 'portable_json',
+      'native-child': native,
+      debounced: 'portable_json',
+    });
+    expect(await formats('durable_object_state', `object_id || '/' || key`)).toEqual({
+      'direct/v': 'portable_json',
+      'direct/n': native,
+      'queued/v': 'portable_json',
+      'queued/n': native,
+      'child/v': 'portable_json',
+      'child/n': native,
+      'native-child/v': native,
+      'native-child/n': native,
+      'debounced/v': 'portable_json',
+      'debounced/n': native,
+      'outside/v': 'portable_json',
+    });
+    expect(await PortableBox.ref(id('direct')).state.get('v')).toBe(1);
+    // A portable object's state can't hold a ref.
+    await expect(PortableBox.ref(id('refs')).state.set('peer', PortableBox.ref(id('direct')))).rejects.toThrow(
+      /pass the object ID/,
+    );
   });
 
   test('portable serialization refuses refs', async () => {

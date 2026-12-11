@@ -2460,10 +2460,11 @@ export class DBOS {
    * Decorator registering a class extending `DurableObject` as a durable object type named `name`.
    *   Equivalent to `DBOS.registerDurableObject(cls, { name })`; its methods use `@DBOS.workflow` and `@DBOS.step`.
    * @param name - The durable object type's name
+   * @param options - How its workflows and state are serialized when they name no format
    */
-  static durableObject(name: string) {
+  static durableObject(name: string, options?: { serialization?: WorkflowSerializationFormat }) {
     function clsdec<T extends DurableObjectClass>(ctor: T) {
-      DBOS.#registerDurableObject(ctor, { name });
+      DBOS.#registerDurableObject(ctor, { name, serialization: options?.serialization });
     }
     return clsdec;
   }
@@ -2511,6 +2512,12 @@ export class DBOS {
     if (getClassAlias(cls) !== undefined) {
       throw new DBOSConflictingRegistrationError(
         `Durable object ${name} cannot also be named with @DBOS.className; its object name is its only name`,
+      );
+    }
+    const serialization: unknown = config.serialization;
+    if (serialization !== undefined && serialization !== 'native' && serialization !== 'portable') {
+      throw new DBOSConflictingRegistrationError(
+        `Durable object ${name} has an invalid serialization ${JSON.stringify(serialization)}; use 'native' or 'portable'`,
       );
     }
     if (isClassNameInUse(name, cls)) {
@@ -2573,7 +2580,7 @@ export class DBOS {
     for (const op of getOwnClassOperations(cls)) {
       if (op.isInstance) op.isDurableObjectMethod = true;
     }
-    recordDurableObject(cls, name);
+    recordDurableObject(cls, name, config.serialization);
     // Refs serialize as their ID and are rebuilt with ref(), so live dependencies are never stored.
     registerSerializationRecipe<DurableObject, string>({
       name: `DBOS.DurableObject:${name}`,

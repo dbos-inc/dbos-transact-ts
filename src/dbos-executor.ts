@@ -71,7 +71,7 @@ import {
   transactionalDataSources,
 } from './decorators';
 import { JsonWorkflowArgs } from '../schemas/system_db_schema';
-import { DurableObject, getDurableObjectClass } from './durable_object';
+import { DurableObject, getDurableObjectClass, objectSerialization } from './durable_object';
 import {
   runInStepContext,
   functionIDGetIncrement,
@@ -607,7 +607,8 @@ export class DBOSExecutor {
     const configTarget = target instanceof ConfiguredInstance ? target : undefined;
     const { name: workflowName, className } = getRegisteredFunctionFullName(wf);
     const workflowClassName = objectTarget ? '' : className;
-    const serializationType = wInfo.workflowConfig.serialization;
+    const serializationType =
+      wInfo.workflowConfig.serialization ?? (objectTarget ? objectSerialization(objectTarget.constructor) : undefined);
     let funcArgs: Awaited<ReturnType<typeof serializeFunctionInputOutput>>;
     try {
       funcArgs = await serializeFunctionInputOutput(
@@ -690,7 +691,9 @@ export class DBOSExecutor {
       ? wConfig.maxRecoveryAttempts
       : DEFAULT_MAX_RECOVERY_ATTEMPTS;
 
-    let serializationType = wInfo?.workflowConfig?.serialization;
+    let serializationType =
+      wInfo?.workflowConfig?.serialization ??
+      (objectTarget ? objectSerialization(objectTarget.constructor) : undefined);
     const funcArgs = await serializeFunctionInputOutput(
       serializationType === 'portable' ? ({ positionalArgs: args } as JsonWorkflowArgs) : args,
       [wfname, '<arguments>'],
