@@ -331,6 +331,16 @@ DBOS.registerDurableObject(AbstractListed, { name: 'AbstractListed', workflows: 
 class ConcreteListed extends AbstractListed {}
 DBOS.registerDurableObject(ConcreteListed, { name: 'ConcreteListed' });
 
+// Registered under a name other than its class's, with a debouncer built before launch renames it.
+class RenamedCounter extends DurableObject {
+  async add(n: number): Promise<number> {
+    return Promise.resolve(n);
+  }
+}
+DBOS.registerDurableObject(RenamedCounter, { name: 'renamed-counter', workflows: { add: {} } });
+// eslint-disable-next-line @typescript-eslint/unbound-method
+const renamedDebouncer = new Debouncer({ workflow: RenamedCounter.prototype.add, target: RenamedCounter.ref('r1') });
+
 // Workflows and state serialized as their object type sets, unless a method or write names its own.
 @DBOS.durableObject('PortableBox', { serialization: 'portable' })
 class PortableBox extends DurableObject {
@@ -670,6 +680,10 @@ describeUnlessSharded('durable object execution', () => {
     const handle = await DBOS.startWorkflow(Peer.ref('sender2'), { queueName: plain }).relay(peer);
     expect((await handle.getResult()).equals(peer)).toBe(true);
     expect(((await (await redispatchWorkflowById(wfid)).getResult()) as Peer).equals(peer)).toBe(true);
+  });
+
+  test('a debouncer built before launch finds an object registered under another name', async () => {
+    expect(await (await renamedDebouncer.debounce(randomUUID(), 100, 3)).getResult()).toBe(3);
   });
 
   test('an object type sets the serialization of its workflows and state', async () => {

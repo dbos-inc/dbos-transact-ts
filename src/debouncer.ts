@@ -191,14 +191,15 @@ function classifyBounce(
 }
 
 export class Debouncer<Args extends unknown[], Return> {
-  private readonly cfg: DebouncerParams;
+  private readonly cfg: Omit<DebouncerParams, 'workflowClassName'>;
+  private readonly workflow: UntypedAsyncFunction;
   private readonly target: DurableObject | ConfiguredInstance | undefined;
   private readonly targetKey: string | symbol | undefined;
   constructor(params: DebouncerConfig<Args, Return>) {
     const wInfo = getFunctionRegistration(params.workflow);
+    this.workflow = params.workflow as UntypedAsyncFunction;
     this.cfg = {
       workflowName: wInfo?.name ?? params.workflow.name,
-      workflowClassName: getRegisteredFunctionClassName(params.workflow),
       startWorkflowParams: params.startWorkflowParams,
       debounceTimeoutMs: params.debounceTimeoutMs,
       applicationName: params.applicationName,
@@ -219,6 +220,11 @@ export class Debouncer<Args extends unknown[], Return> {
     }
   }
 
+  // Read when used: launch renames a class registered under another name, as every durable object is.
+  private get workflowClassName(): string {
+    return getRegisteredFunctionClassName(this.workflow);
+  }
+
   /** Where the debounced workflow runs, and the class name its row stores. */
   private identity(): { identity: DebounceIdentity; rowClassName: string } {
     const identity: DebounceIdentity = {
@@ -234,7 +240,7 @@ export class Debouncer<Args extends unknown[], Return> {
     if (this.target instanceof ConfiguredInstance) {
       identity.workflowConfigName = this.target.name;
     }
-    return { identity, rowClassName: this.cfg.workflowClassName };
+    return { identity, rowClassName: this.workflowClassName };
   }
 
   async debounce(debounceKey: string, debouncePeriodMs: number, ...args: Args): Promise<WorkflowHandle<Return>> {
@@ -254,7 +260,7 @@ export class Debouncer<Args extends unknown[], Return> {
     const pinnedWorkflowID = getNextWFID(this.cfg.startWorkflowParams?.workflowID);
 
     // Resolve the workflow function so bounced inputs serialize identically to enqueued ones.
-    const methReg = getFunctionRegistrationByName(this.cfg.workflowClassName, this.cfg.workflowName);
+    const methReg = getFunctionRegistrationByName(this.workflowClassName, this.cfg.workflowName);
     if (!methReg || !methReg.registeredFunction) {
       throw new DBOSError(`Invalid workflow name provided to debouncer: ${this.cfg.workflowName}`);
     }
