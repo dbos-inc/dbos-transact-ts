@@ -183,6 +183,39 @@ describe('durable object registration', () => {
     }).toThrow(/cannot also be named with @DBOS.className/);
   });
 
+  test('code before super() can neither break nor take the identity ref() is handing over', () => {
+    @DBOS.durableObject('HandoffPeer')
+    class HandoffPeer extends DurableObject {}
+
+    // A ref made before super() leaves the outer object's identity intact.
+    class HandoffOwner extends DurableObject {
+      readonly peer: HandoffPeer;
+      constructor() {
+        const peer = HandoffPeer.ref('p');
+        super();
+        this.peer = peer;
+      }
+    }
+    DBOS.registerDurableObject(HandoffOwner, { name: 'HandoffOwner' });
+    const owner = HandoffOwner.ref('o');
+    expect([owner.objectName, owner.objectID]).toEqual(['HandoffOwner', 'o']);
+    expect([owner.peer.objectName, owner.peer.objectID]).toEqual(['HandoffPeer', 'p']);
+
+    // Constructing another object type directly before super() is refused, not handed this one's identity.
+    class HandoffThief extends DurableObject {
+      constructor() {
+        new HandoffPeer();
+        super();
+      }
+    }
+    DBOS.registerDurableObject(HandoffThief, { name: 'HandoffThief' });
+    expect(() => HandoffThief.ref('t')).toThrow(/HandoffPeer is a durable object and cannot be constructed directly/);
+
+    // Nothing is left pending: direct construction is still refused, and refs still work.
+    expect(() => new HandoffPeer()).toThrow(/cannot be constructed directly/);
+    expect(HandoffOwner.ref('again').objectID).toBe('again');
+  });
+
   test('a round-tripped ref keeps its own live dependencies', async () => {
     const peer = Emitting.ref('e');
     // A listener added after construction, which the rebuilt ref's fresh emitter doesn't have.

@@ -18,8 +18,8 @@ export interface DurableObjectInfo {
 const objectInfoByClass: Map<object, DurableObjectInfo> = new Map();
 const objectClassesByName: Map<string, DurableObjectClass> = new Map();
 
-// The identity ref() hands to the DurableObject constructor; consumed before any subclass code runs.
-let pendingIdentity: { objectName: string; objectID: string } | undefined;
+// The identity ref() hands to the DurableObject constructor of the class it is building.
+let pendingIdentity: { cls: object; objectName: string; objectID: string } | undefined;
 
 /** A concrete class extending DurableObject. */
 export type DurableObjectClass<T extends DurableObject = DurableObject> = (new () => T) &
@@ -205,12 +205,13 @@ export abstract class DurableObject {
 
   constructor() {
     const identity = pendingIdentity;
-    pendingIdentity = undefined;
-    if (identity === undefined) {
+    // Only the class ref() is building takes the identity, so code before a subclass's super() can't take it.
+    if (identity === undefined || identity.cls !== new.target) {
       throw new DBOSError(
         `${new.target.name} is a durable object and cannot be constructed directly; use ${new.target.name}.ref(objectID)`,
       );
     }
+    pendingIdentity = undefined;
     this.#objectName = identity.objectName;
     this.#objectID = identity.objectID;
   }
@@ -226,11 +227,13 @@ export abstract class DurableObject {
     if (typeof objectID !== 'string' || objectID === '') {
       throw new DBOSError('A durable object ID must be a non-empty string');
     }
-    pendingIdentity = { objectName: info.name, objectID };
+    // Restored afterwards, so a ref() made before a subclass's super() leaves the outer one's identity intact.
+    const outer = pendingIdentity;
+    pendingIdentity = { cls: this, objectName: info.name, objectID };
     try {
       return new this();
     } finally {
-      pendingIdentity = undefined;
+      pendingIdentity = outer;
     }
   }
 
