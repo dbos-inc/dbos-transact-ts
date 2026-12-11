@@ -185,7 +185,7 @@ describeUnlessSharded('sysdb migration runner', () => {
       expect(await indexExists(client, index)).toBe(true);
     }
 
-    // enqueue_workflow gained a trailing application_name parameter.
+    // enqueue_workflow gained trailing application_name, then object_name and object_id, parameters.
     const fn = await client.query<{ args: string }>(
       `SELECT pg_get_function_identity_arguments(p.oid) AS args
          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -194,7 +194,7 @@ describeUnlessSharded('sysdb migration runner', () => {
     );
     expect(fn.rows).toHaveLength(1);
     expect(fn.rows[0].args.endsWith('text')).toBe(true);
-    expect(fn.rows[0].args.split(',').length).toBe(17);
+    expect(fn.rows[0].args.split(',').length).toBe(19);
   });
 
   // Long-abandoned tables; dropping them leaves the schema identical to every other SDK's at the shared base.

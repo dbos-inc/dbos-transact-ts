@@ -42,6 +42,8 @@ export interface workflow_status {
   suspend_key?: string | null; // Topic a SUSPENDED recv waits on; delay_until_epoch_ms holds its wake time.
   archive_pending?: boolean | null; // TRUE from a terminal transition until the archiver has written it; else NULL.
   result_waiter_ids?: string[] | null; // Workflows SUSPENDED awaiting this one's result; woken when it completes.
+  object_name?: string | null; // Durable object this workflow method runs on; NULL for other workflows.
+  object_id?: string | null;
 }
 
 export interface notifications {
@@ -119,6 +121,20 @@ export interface workflow_schedules {
   cron_timezone: string | null;
   queue_name: string | null;
   application_name?: string | null; // Owning application. NULL means unclaimed; schedule_name stays globally unique.
+  object_name?: string | null; // Durable object whose method the schedule runs.
+  object_id?: string | null;
+  queue_partition_key?: string | null; // Partition the schedule's runs are enqueued under.
+}
+
+// One key of a durable object's state, scoped by the owning application.
+export interface durable_object_state {
+  application_name: string;
+  object_name: string;
+  object_id: string;
+  key: string;
+  value: string;
+  serialization: string | null;
+  updated_at: number;
 }
 
 // Objects stored with DBOS.storeExternalObject; workflow_uuid is the owner.

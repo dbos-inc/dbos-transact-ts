@@ -56,6 +56,8 @@ import {
 import { randomUUID } from 'node:crypto';
 import { bindShardKeys, withClearedShardKeyState } from './shard_keys';
 import {
+  ConfiguredInstance,
+  findClassOperation,
   getConfiguredInstance,
   getLifecycleListeners,
   UntypedAsyncFunction,
@@ -69,6 +71,7 @@ import {
   transactionalDataSources,
 } from './decorators';
 import { JsonWorkflowArgs } from '../schemas/system_db_schema';
+import { DurableObject, getDurableObjectClass, objectSerialization } from './durable_object';
 import {
   runInStepContext,
   functionIDGetIncrement,
@@ -343,6 +346,8 @@ export interface PrepareEnqueuedWorkflowOptions {
    * forever rather than failing.
    */
   readonly queuePartitionKey?: string;
+  /** The object an instance-method workflow runs on: a `ConfiguredInstance` or a durable object ref. */
+  readonly target?: ConfiguredInstance | DurableObject;
 }
 
 export const OperationType = {
@@ -535,8 +540,18 @@ export class DBOSExecutor {
   }
 
   #getFunctionInfoFromWFStatus(wf: WorkflowStatusInternal) {
+    if (wf.objectName !== undefined) {
+      // A durable object method is found on the object's class, or on the base it inherits it from.
+      const objectClass = getDurableObjectClass(wf.objectName);
+      const methReg = objectClass ? findClassOperation(objectClass, wf.workflowName) : undefined;
+      return { methReg, configuredInst: null, objectClass };
+    }
     const methReg = getFunctionRegistrationByName(wf.workflowClassName, wf.workflowName);
-    return { methReg, configuredInst: getConfiguredInstance(wf.workflowClassName, wf.workflowConfigName) };
+    return {
+      methReg,
+      configuredInst: getConfiguredInstance(wf.workflowClassName, wf.workflowConfigName),
+      objectClass: undefined,
+    };
   }
 
   static async reviveResultOrError<R = unknown>(r: SystemDatabaseStoredResult, serializer: DBOSSerializer): Promise<R> {
@@ -570,15 +585,30 @@ export class DBOSExecutor {
     if (!wInfo || !wInfo.workflowConfig) {
       throw new DBOSNotRegisteredError(wf.name, `${wf.name} is not a registered workflow function`);
     }
-    if (wInfo.isInstance) {
-      // The row would carry no config name, so the dequeuer could not find the instance to bind and
-      // would run the workflow with a null `this`.
+    const target = options.target;
+    if (wInfo.isInstance && target === undefined) {
+      // Without a target the row names no instance, so the dequeuer would run the workflow with a null `this`.
       throw new DBOSError(
-        `Cannot enqueue instance method "${wInfo.name}" in a batch. Only static methods and free functions can be used.`,
+        `Cannot enqueue instance method "${wInfo.name}" in a batch without a target. Pass its ConfiguredInstance or durable object ref as \`target\`.`,
       );
     }
-    const { name: workflowName, className: workflowClassName } = getRegisteredFunctionFullName(wf);
-    const serializationType = wInfo.workflowConfig.serialization;
+    if (target !== undefined && !wInfo.isInstance) {
+      throw new DBOSError(`Cannot enqueue "${wInfo.name}" with a target: it is not an instance method`);
+    }
+    const isObjectMethod = wInfo.isDurableObjectMethod === true;
+    if (target !== undefined && isObjectMethod !== target instanceof DurableObject) {
+      throw new DBOSError(
+        isObjectMethod
+          ? `Durable object workflow "${wInfo.name}" must be enqueued with a durable object ref as its target`
+          : `Workflow "${wInfo.name}" is not a durable object method; its target must be a ConfiguredInstance`,
+      );
+    }
+    const objectTarget = target instanceof DurableObject ? target : undefined;
+    const configTarget = target instanceof ConfiguredInstance ? target : undefined;
+    const { name: workflowName, className } = getRegisteredFunctionFullName(wf);
+    const workflowClassName = objectTarget ? '' : className;
+    const serializationType =
+      wInfo.workflowConfig.serialization ?? (objectTarget ? objectSerialization(objectTarget.constructor) : undefined);
     let funcArgs: Awaited<ReturnType<typeof serializeFunctionInputOutput>>;
     try {
       funcArgs = await serializeFunctionInputOutput(
@@ -597,7 +627,7 @@ export class DBOSExecutor {
       status: StatusString.ENQUEUED,
       workflowName,
       workflowClassName,
-      workflowConfigName: '',
+      workflowConfigName: configTarget?.name ?? '',
       queueName: options.queueName,
       output: null,
       error: null,
@@ -613,6 +643,8 @@ export class DBOSExecutor {
       serialization: funcArgs.sername,
       // This application owns what it starts; reaching another one requires naming it.
       applicationName: globalParams.appName,
+      objectName: objectTarget?.objectName,
+      objectID: objectTarget?.objectID,
     };
   }
 
@@ -648,6 +680,7 @@ export class DBOSExecutor {
     const wfNames = getRegisteredFunctionFullName(wf);
     const wfname = wfNames.name;
     const wfclassname = wfNames.className;
+    const objectTarget = params.target instanceof DurableObject ? params.target : undefined;
 
     if (!wInfo || !wInfo.workflowConfig) {
       throw new DBOSNotRegisteredError(wf.name);
@@ -658,17 +691,29 @@ export class DBOSExecutor {
       ? wConfig.maxRecoveryAttempts
       : DEFAULT_MAX_RECOVERY_ATTEMPTS;
 
-    let serializationType = wInfo?.workflowConfig?.serialization;
-    const funcArgs = await serializeFunctionInputOutput(
-      serializationType === 'portable' ? ({ positionalArgs: args } as JsonWorkflowArgs) : args,
-      [wfname, '<arguments>'],
-      this.serializer,
-      serializationType,
-    );
-    args =
-      serializationType === 'portable'
-        ? ((funcArgs.deserialized as JsonWorkflowArgs).positionalArgs! as T)
-        : (funcArgs.deserialized as T);
+    let serializationType =
+      wInfo?.workflowConfig?.serialization ??
+      (objectTarget ? objectSerialization(objectTarget.constructor) : undefined);
+    let input: string | null;
+    let inputSerialization: string | null;
+    if (params.dequeuedStatus) {
+      // Decoded from the row, as a replay sees them: re-encoding them in the flag's format would change them.
+      input = params.dequeuedStatus.input;
+      inputSerialization = params.dequeuedStatus.serialization;
+    } else {
+      const funcArgs = await serializeFunctionInputOutput(
+        serializationType === 'portable' ? ({ positionalArgs: args } as JsonWorkflowArgs) : args,
+        [wfname, '<arguments>'],
+        this.serializer,
+        serializationType,
+      );
+      args =
+        serializationType === 'portable'
+          ? ((funcArgs.deserialized as JsonWorkflowArgs).positionalArgs! as T)
+          : (funcArgs.deserialized as T);
+      input = funcArgs.stringified;
+      inputSerialization = funcArgs.sername;
+    }
 
     const delaySeconds = params.enqueueOptions?.delaySeconds;
     let delayUntilEpochMS =
@@ -694,8 +739,9 @@ export class DBOSExecutor {
             : StatusString.ENQUEUED
           : StatusString.PENDING,
       workflowName: wfname,
-      workflowClassName: wfclassname,
-      workflowConfigName: params.configuredInstance?.name || '',
+      // A durable object method's row names its object instead of a class or instance.
+      workflowClassName: objectTarget ? '' : wfclassname,
+      workflowConfigName: objectTarget ? '' : (params.target as ConfiguredInstance | undefined)?.name || '',
       queueName: params.queueName,
       output: null,
       error: null,
@@ -710,18 +756,20 @@ export class DBOSExecutor {
       applicationID: globalParams.appID,
       timeoutMS: timeoutMS,
       deadlineEpochMS: deadlineEpochMS,
-      input: funcArgs.stringified,
+      input,
       deduplicationID: params.enqueueOptions?.deduplicationID,
       priority: priority ?? 0,
       queuePartitionKey: params.enqueueOptions?.queuePartitionKey,
       parentWorkflowID: callerID,
-      serialization: funcArgs.sername,
+      serialization: inputSerialization,
       delayUntilEpochMS,
       attributes: params.workflowAttributes,
       debounceDeadlineEpochMS,
       isDebounced: params.enqueueOptions?.isDebounced ?? false,
       applicationName: ownerAppName,
       shardKey: params.shardKey,
+      objectName: objectTarget?.objectName,
+      objectID: objectTarget?.objectID,
     };
     const shardKey = params.shardKey;
 
@@ -937,7 +985,7 @@ export class DBOSExecutor {
                 shardKeyForNextWorkflow: undefined,
               },
               // The body starts with no caller's shard keys; its own lives on the context.
-              () => withClearedShardKeyState(() => wf.call(params.configuredInstance, ...args)),
+              () => withClearedShardKeyState(() => wf.call(params.target, ...args)),
             );
           });
 
@@ -974,7 +1022,7 @@ export class DBOSExecutor {
               pendingAdopt = `Workflow ${workflowID} was cancelled during execution. Waiting for the recorded outcome`;
             } else {
               const e = new DBOSAwaitedWorkflowCancelledError(err.workflowID);
-              const { recorded } = await handleWorkflowError(e as Error, this);
+              const { recorded } = await handleWorkflowError(e, this);
               if (recorded) {
                 throw e;
               }
@@ -1854,7 +1902,15 @@ export class DBOSExecutor {
     }
     const recoverCtx = this.#getRecoveryContext(workflowID, wfStatus);
 
-    const { methReg, configuredInst } = this.#getFunctionInfoFromWFStatus(wfStatus);
+    const { methReg, configuredInst, objectClass } = this.#getFunctionInfoFromWFStatus(wfStatus);
+
+    if (wfStatus.objectName !== undefined && (!objectClass || wfStatus.objectID === undefined)) {
+      this.logger.error(`Cannot find durable object '${wfStatus.objectName}' for ID ${workflowID}`);
+      throw new DBOSNotRegisteredError(
+        wfStatus.objectName,
+        `Durable object '${wfStatus.objectName}' is not registered; did you change your code?`,
+      );
+    }
 
     // A named instance this process never constructed would otherwise run the workflow with a null `this`.
     if (wfStatus.workflowConfigName && !configuredInst) {
@@ -1871,12 +1927,32 @@ export class DBOSExecutor {
       wfStatus.queuePartitionKey !== undefined ? { queuePartitionKey: wfStatus.queuePartitionKey } : undefined;
 
     if (methReg?.workflowConfig) {
+      let target: ConfiguredInstance | DurableObject | null = configuredInst;
+      if (objectClass) {
+        try {
+          target = objectClass.ref(wfStatus.objectID!);
+        } catch (err) {
+          // A failing constructor fails the workflow, rather than leaving it PENDING and holding its partition.
+          this.logger.error(
+            `Workflow ${workflowID}: could not rebuild durable object '${wfStatus.objectName}' ('${wfStatus.objectID}'): ${(err as Error).message}`,
+          );
+          const sererr = await serializeResErrorWithSerializer(err as Error, this.serializer, wfStatus.serialization);
+          await bindShardKeys([[workflowID, wfStatus.shardKey]], () =>
+            this.systemDatabase.recordWorkflowError(
+              workflowID,
+              { ...wfStatus, error: sererr.serializedValue },
+              ownerXid,
+            ),
+          );
+          throw err;
+        }
+      }
       return await runWithTopContext(recoverCtx, async () => {
         return await this.workflow(
           methReg.registeredFunction as UntypedAsyncFunction,
           {
             workflowUUID: workflowID,
-            configuredInstance: configuredInst,
+            target,
             queueName: wfStatus.queueName,
             enqueueOptions,
             executeWorkflow: true,

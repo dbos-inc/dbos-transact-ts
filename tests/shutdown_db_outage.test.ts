@@ -97,7 +97,7 @@ function failOutputWrites(workflowID: string) {
   // The outcome's one-statement write, which every backend but Citus takes.
   const pool = DBOSExecutor.globalInstance!.systemDatabase.pool;
   const query = pool.query.bind(pool) as (text: unknown, values?: unknown[]) => Promise<unknown>;
-  const poolSpy = jest.spyOn(pool, 'query').mockImplementation((async (text: unknown, values?: unknown[]) => {
+  const poolSpy = jest.spyOn(pool, 'query').mockImplementation(async (text: unknown, values?: unknown[]) => {
     const outcome = typeof text === 'string' && text.includes('WITH updated AS');
     if (state.failing && outcome && values?.[0] === StatusString.SUCCESS && values.includes(workflowID)) {
       state.attempts++;
@@ -105,7 +105,7 @@ function failOutputWrites(workflowID: string) {
       throw connectionRefused();
     }
     return query(text, values);
-  }) as never);
+  });
   return { state, failed, spy, poolSpy };
 }
 

@@ -3,13 +3,16 @@ import { runTransactionalInternalStep, StartWorkflowParams } from './dbos';
 import { DBOSExecutor } from './dbos-executor';
 import { getNextWFID } from './context';
 import {
+  ConfiguredInstance,
   ensureDBOSIsLaunched,
   getFunctionRegistration,
   getFunctionRegistrationByName,
   getRegisteredFunctionClassName,
   UntypedAsyncFunction,
 } from './decorators';
+import { DurableObject, objectSerialization } from './durable_object';
 import { DBOSError, DBOSQueueDuplicatedError, getDBOSErrorCode, QueueDedupIDDuplicated } from './error';
+import { validateObjectOptions } from './enqueue_options';
 import { serializeArgs, serializeFunctionInputOutput } from './serialization';
 import { DebounceResult, InternalEnqueueOptions } from './system_database';
 import { INTERNAL_QUEUE_NAME } from './utils';
@@ -26,8 +29,50 @@ interface DebouncerParams {
   applicationName?: string;
 }
 
+// Where a debounced workflow runs; debounces coalesce only when all of it matches.
+interface DebounceIdentity {
+  queuePartitionKey?: string;
+  workflowConfigName?: string;
+  objectName?: string;
+  objectID?: string;
+}
+
+/**
+ * The deduplication ID a debounce holds. Plain: `${className}.${workflowName}-${key}`. With an identity, the key is
+ * replaced by JSON.stringify([partitionKey, configName, objectName, objectID, key]); className is the row's.
+ */
+export function debounceDeduplicationID(
+  className: string,
+  workflowName: string,
+  debounceKey: string,
+  identity: DebounceIdentity,
+): string {
+  const fields = [
+    identity.queuePartitionKey ?? null,
+    identity.workflowConfigName || null,
+    identity.objectName ?? null,
+    identity.objectID ?? null,
+  ];
+  const prefix = `${className}.${workflowName}-`;
+  return fields.every((f) => f === null)
+    ? `${prefix}${debounceKey}`
+    : `${prefix}${JSON.stringify([...fields, debounceKey])}`;
+}
+
+/** The property holding `workflow` on `target` or its prototype chain, so the debounce can start it there. */
+function methodKey(target: object, workflow: UntypedAsyncFunction): string | symbol | undefined {
+  for (let o: object | null = target; o && o !== Object.prototype; o = Object.getPrototypeOf(o) as object | null) {
+    for (const key of Reflect.ownKeys(o)) {
+      if (Object.getOwnPropertyDescriptor(o, key)?.value === workflow) return key;
+    }
+  }
+  return undefined;
+}
+
 interface DebouncerConfig<Args extends unknown[], Return> {
   workflow: (...args: Args) => Promise<Return>;
+  /** The durable object ref or configured instance the workflow method runs on. */
+  target?: DurableObject | ConfiguredInstance;
   startWorkflowParams?: StartWorkflowParams;
   debounceTimeoutMs?: number;
   /** The application this debounce acts for. Defaults to the caller's own. */
@@ -37,6 +82,11 @@ interface DebouncerConfig<Args extends unknown[], Return> {
 interface DebouncerClientConfig {
   workflowName: string;
   workflowClassName?: string;
+  /** The configured instance the workflow method runs on. */
+  workflowConfigName?: string;
+  /** The durable object the workflow method runs on; given together, never with a class or instance. */
+  objectName?: string;
+  objectID?: string;
   startWorkflowParams?: StartWorkflowParams;
   debounceTimeoutMs?: number;
   // Serialization format for the workflow's inputs, e.g. 'portable' for a workflow registered with portable serialization.
@@ -58,9 +108,9 @@ function isQueueDeduplicatedError(e: unknown): boolean {
 
 /**
  * A debounce owns the workflow's deduplication ID (the debounce key) and its delay
- * (the debounce period), so a caller must not also set them. Priority and partition
- * keys are rejected because they cannot apply to a debounced enqueue. A server-side
- * debounce also rejects a caller-set applicationName; the client accepts it as a fallback.
+ * (the debounce period), so a caller must not also set them. Priority is rejected
+ * because it cannot apply to a debounced enqueue. A server-side debounce also
+ * rejects a caller-set applicationName; the client accepts it as a fallback.
  */
 function rejectConflictingOptions(params: StartWorkflowParams | undefined, rejectApplicationName = false): void {
   const enqueueOptions = params?.enqueueOptions;
@@ -82,11 +132,6 @@ function rejectConflictingOptions(params: StartWorkflowParams | undefined, rejec
       'Cannot debounce a workflow with a priority set: priority is not supported for debounced workflows.',
     );
   }
-  if (enqueueOptions?.queuePartitionKey !== undefined) {
-    throw new DBOSError(
-      'Cannot debounce a workflow with a queue partition key set: partition keys are not supported for debounced workflows.',
-    );
-  }
   if (params?.duplicationPolicy === 'return-existing') {
     throw new DBOSError(
       "Cannot debounce a workflow with duplicationPolicy 'return-existing': a debounce owns the deduplication behavior.",
@@ -106,8 +151,9 @@ type BounceAction = 'return' | 'enqueue' | 'raise' | 'retry';
  * Decide what a debounce caller should do after a bounce attempt.
  * - 'return': an existing debounced workflow was extended; return a handle to it.
  * - 'enqueue': the key is unheld; enqueue a fresh debounced workflow.
- * - 'raise': the key is held by a non-debounced workflow, by a different workflow
- *   whose debounce key collides, or by an application other than the target; surface the conflict.
+ * - 'raise': the key is held by a non-debounced workflow, by a different workflow (or another
+ *   partition, instance or object) whose debounce key collides, or by an application other than the
+ *   target; surface the conflict.
  * - 'retry': a same-name debounced holder flipped out of DELAYED mid-bounce (a rare race); retry.
  */
 function classifyBounce(
@@ -128,6 +174,9 @@ function classifyBounce(
   if (result.holderWorkflowName !== workflowName || (result.holderWorkflowClassName ?? '') !== workflowClassName) {
     return 'raise';
   }
+  if (result.holderIdentityMatches === false) {
+    return 'raise';
+  }
   // A foreign holder never leaves DELAYED on the target's account, so retrying would spin.
   // Missing on a checkpoint recorded before holders carried an owner, which reads as unclaimed.
   const holderApplicationName = result.holderApplicationName ?? null;
@@ -142,16 +191,56 @@ function classifyBounce(
 }
 
 export class Debouncer<Args extends unknown[], Return> {
-  private readonly cfg: DebouncerParams;
+  private readonly cfg: Omit<DebouncerParams, 'workflowClassName'>;
+  private readonly workflow: UntypedAsyncFunction;
+  private readonly target: DurableObject | ConfiguredInstance | undefined;
+  private readonly targetKey: string | symbol | undefined;
   constructor(params: DebouncerConfig<Args, Return>) {
     const wInfo = getFunctionRegistration(params.workflow);
+    this.workflow = params.workflow as UntypedAsyncFunction;
     this.cfg = {
       workflowName: wInfo?.name ?? params.workflow.name,
-      workflowClassName: getRegisteredFunctionClassName(params.workflow),
       startWorkflowParams: params.startWorkflowParams,
       debounceTimeoutMs: params.debounceTimeoutMs,
       applicationName: params.applicationName,
     };
+    this.target = params.target;
+    if (this.target !== undefined) {
+      if (!(this.target instanceof DurableObject) && !(this.target instanceof ConfiguredInstance)) {
+        throw new DBOSError('A debouncer target must be a durable object ref or a ConfiguredInstance');
+      }
+      this.targetKey = methodKey(this.target, params.workflow as UntypedAsyncFunction);
+      if (this.targetKey === undefined) {
+        throw new DBOSError(`Cannot debounce "${this.cfg.workflowName}": it is not a method of the debouncer's target`);
+      }
+    } else if (wInfo?.isInstance) {
+      throw new DBOSError(
+        `Cannot debounce instance method "${this.cfg.workflowName}" without a target: pass the object or instance to run it on as \`target\``,
+      );
+    }
+  }
+
+  // Read when used: launch renames a class registered under another name, as every durable object is.
+  private get workflowClassName(): string {
+    return getRegisteredFunctionClassName(this.workflow);
+  }
+
+  /** Where the debounced workflow runs, and the class name its row stores. */
+  private identity(): { identity: DebounceIdentity; rowClassName: string } {
+    const identity: DebounceIdentity = {
+      queuePartitionKey: this.cfg.startWorkflowParams?.enqueueOptions?.queuePartitionKey,
+    };
+    if (this.target instanceof DurableObject) {
+      // Object rows store no class name; the object identifies the type.
+      return {
+        identity: { ...identity, objectName: this.target.objectName, objectID: this.target.objectID },
+        rowClassName: '',
+      };
+    }
+    if (this.target instanceof ConfiguredInstance) {
+      identity.workflowConfigName = this.target.name;
+    }
+    return { identity, rowClassName: this.workflowClassName };
   }
 
   async debounce(debounceKey: string, debouncePeriodMs: number, ...args: Args): Promise<WorkflowHandle<Return>> {
@@ -163,19 +252,22 @@ export class Debouncer<Args extends unknown[], Return> {
 
     const exec = DBOSExecutor.globalInstance!;
     const queueName = this.cfg.startWorkflowParams?.queueName ?? INTERNAL_QUEUE_NAME;
-    const deduplicationID = `${this.cfg.workflowClassName}.${this.cfg.workflowName}-${debounceKey}`;
+    const { identity, rowClassName } = this.identity();
+    const deduplicationID = debounceDeduplicationID(rowClassName, this.cfg.workflowName, debounceKey, identity);
 
     // Capture a pinned workflow ID once: it is re-applied on every enqueue attempt (a lost
     // dedup race consumes it before throwing) and goes unused when a bounce coalesces.
     const pinnedWorkflowID = getNextWFID(this.cfg.startWorkflowParams?.workflowID);
 
     // Resolve the workflow function so bounced inputs serialize identically to enqueued ones.
-    const methReg = getFunctionRegistrationByName(this.cfg.workflowClassName, this.cfg.workflowName);
+    const methReg = getFunctionRegistrationByName(this.workflowClassName, this.cfg.workflowName);
     if (!methReg || !methReg.registeredFunction) {
       throw new DBOSError(`Invalid workflow name provided to debouncer: ${this.cfg.workflowName}`);
     }
     const func = methReg.registeredFunction as UntypedAsyncFunction;
-    const serializationType = methReg.workflowConfig?.serialization;
+    const serializationType =
+      methReg.workflowConfig?.serialization ??
+      (this.target instanceof DurableObject ? objectSerialization(this.target.constructor) : undefined);
     // One owner for the whole operation: the bounce scope, the conflict check, and the fresh enqueue must agree.
     const targetApp = this.cfg.applicationName ?? exec.systemDatabase.appName;
 
@@ -191,20 +283,21 @@ export class Debouncer<Args extends unknown[], Return> {
       );
       const bounceParams = {
         workflowName: this.cfg.workflowName,
-        workflowClassName: this.cfg.workflowClassName,
+        workflowClassName: rowClassName,
         queueName,
         deduplicationID,
         delayUntilEpochMS: Date.now() + debouncePeriodMs,
         input: funcArgs.stringified,
         serialization: funcArgs.sername,
         applicationName: targetApp,
+        ...identity,
       };
       const result = await runTransactionalInternalStep<DebounceResult>(
         (client) => exec.systemDatabase.debounceDelayedWorkflow(bounceParams, client),
         'DBOS.debounceDelayedWorkflow',
       );
 
-      const action = classifyBounce(result, this.cfg.workflowName, this.cfg.workflowClassName, targetApp);
+      const action = classifyBounce(result, this.cfg.workflowName, rowClassName, targetApp);
       if (action === 'return') {
         return DBOS.retrieveWorkflow<Return>(result.bouncedWorkflowID!);
       }
@@ -225,10 +318,11 @@ export class Debouncer<Args extends unknown[], Return> {
           debounceDeadlineEpochMS,
           isDebounced: true,
           applicationName: this.cfg.applicationName,
+          queuePartitionKey: identity.queuePartitionKey,
         };
         // A null timeout detaches any propagated workflow deadline: a debounce delay can be long,
         // so an inherited absolute deadline could expire before the debounced workflow ever runs.
-        const handle = await DBOS.startWorkflow(func, {
+        const startParams: StartWorkflowParams = {
           workflowID: pinnedWorkflowID,
           queueName,
           timeoutMS: this.cfg.startWorkflowParams?.timeoutMS ?? null,
@@ -236,7 +330,17 @@ export class Debouncer<Args extends unknown[], Return> {
           authenticatedUser: this.cfg.startWorkflowParams?.authenticatedUser,
           authenticatedRoles: this.cfg.startWorkflowParams?.authenticatedRoles,
           enqueueOptions,
-        })(...args);
+        };
+        // A method starts on its target, which runs as `this` and is never stored in the inputs.
+        const handle =
+          this.target !== undefined
+            ? await (
+                DBOS.startWorkflow(this.target, startParams) as unknown as Record<
+                  string | symbol,
+                  (...a: unknown[]) => Promise<WorkflowHandle<unknown>>
+                >
+              )[this.targetKey!](...args)
+            : await DBOS.startWorkflow(func, startParams)(...args);
         return handle as WorkflowHandle<Return>;
       } catch (e) {
         // A concurrent debounce grabbed the key between bounce and enqueue; loop to bounce that workflow instead.
@@ -252,6 +356,7 @@ export class Debouncer<Args extends unknown[], Return> {
 export class DebouncerClient {
   private readonly cfg: DebouncerParams;
   private readonly serializationType: WorkflowSerializationFormat;
+  private readonly identity: DebounceIdentity;
   constructor(
     readonly client: DBOSClient,
     params: DebouncerClientConfig,
@@ -264,6 +369,13 @@ export class DebouncerClient {
       applicationName: params.applicationName,
     };
     this.serializationType = params.serializationType;
+    validateObjectOptions(params);
+    this.identity = {
+      queuePartitionKey: params.startWorkflowParams?.enqueueOptions?.queuePartitionKey,
+      workflowConfigName: params.workflowConfigName || undefined,
+      objectName: params.objectName,
+      objectID: params.objectID,
+    };
   }
 
   async debounce(debounceKey: string, debouncePeriodMs: number, ...args: unknown[]): Promise<WorkflowHandle<unknown>> {
@@ -273,7 +385,12 @@ export class DebouncerClient {
     rejectConflictingOptions(this.cfg.startWorkflowParams);
 
     const queueName = this.cfg.startWorkflowParams?.queueName ?? INTERNAL_QUEUE_NAME;
-    const deduplicationID = `${this.cfg.workflowClassName}.${this.cfg.workflowName}-${debounceKey}`;
+    const deduplicationID = debounceDeduplicationID(
+      this.cfg.workflowClassName,
+      this.cfg.workflowName,
+      debounceKey,
+      this.identity,
+    );
     // One owner for the whole operation: the debouncer's target wins, then the workflow options', then the client's.
     const targetApp =
       this.cfg.applicationName ??
@@ -292,6 +409,7 @@ export class DebouncerClient {
         input: serparam.serializedValue,
         serialization: serparam.serialization,
         applicationName: targetApp,
+        ...this.identity,
       });
 
       const action = classifyBounce(result, this.cfg.workflowName, this.cfg.workflowClassName, targetApp);
@@ -312,6 +430,10 @@ export class DebouncerClient {
           {
             workflowName: this.cfg.workflowName,
             workflowClassName: this.cfg.workflowClassName || undefined,
+            workflowConfigName: this.identity.workflowConfigName,
+            objectName: this.identity.objectName,
+            objectID: this.identity.objectID,
+            queuePartitionKey: this.identity.queuePartitionKey,
             queueName,
             workflowID: this.cfg.startWorkflowParams?.workflowID,
             workflowTimeoutMS: this.cfg.startWorkflowParams?.timeoutMS ?? undefined,

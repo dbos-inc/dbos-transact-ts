@@ -791,11 +791,11 @@ describe('run-workflow-once-tests', () => {
           }
           return result;
         }) as never;
-        client.release = ((err?: Error | boolean) => {
+        client.release = (err?: Error | boolean) => {
           client.query = realQuery as never;
           client.release = realRelease;
           realRelease(err);
-        }) as never;
+        };
         return client;
       });
     }) as never);

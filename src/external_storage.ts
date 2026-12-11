@@ -34,7 +34,7 @@ export function checkExternalStores(stores: unknown): ExternalStore[] {
     return [];
   }
   if (!Array.isArray(stores)) {
-    const type = (stores as object).constructor?.name ?? typeof stores;
+    const type = stores.constructor?.name ?? typeof stores;
     throw new DBOSInitializationError(`externalStores must be an array of stores, not a single ${type}; pass [store]`);
   }
   const configured = stores as ExternalStore[];

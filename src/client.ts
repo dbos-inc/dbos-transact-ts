@@ -23,7 +23,12 @@ import {
   type WorkflowStatus,
   validateWorkflowAttributesUpdate,
 } from './workflow';
-import { buildEnqueueStatus, insertEnqueueStatus, type EnqueueWorkflowOptions } from './enqueue_options';
+import {
+  buildEnqueueStatus,
+  insertEnqueueStatus,
+  validateObjectOptions,
+  type EnqueueWorkflowOptions,
+} from './enqueue_options';
 import {
   DBOS,
   runInternalStep,
@@ -1303,6 +1308,9 @@ export class DBOSClient {
     scheduleName: string;
     workflowName: string;
     workflowClassName?: string;
+    /** The durable object the workflow method runs on; given together, never with workflowClassName. */
+    objectName?: string;
+    objectID?: string;
     schedule: string;
     context?: unknown;
     options?: ScheduleOptions;
@@ -1313,6 +1321,7 @@ export class DBOSClient {
      */
     applicationName?: string;
   }): Promise<void> {
+    validateObjectOptions(options);
     validateCrontab(options.schedule);
     if (options.options?.cronTimezone) {
       validateTimezone(options.options.cronTimezone);
@@ -1332,6 +1341,9 @@ export class DBOSClient {
         queueName: options.options?.queueName ?? null,
         applicationName: options.applicationName ?? this.systemDatabase.appName,
         shardKey: options.options?.shardKey,
+        objectName: options.objectName,
+        objectID: options.objectID,
+        queuePartitionKey: options.options?.queuePartitionKey,
       };
       await this.systemDatabase.createSchedule(schedInternal);
     });
@@ -1412,16 +1424,20 @@ export class DBOSClient {
       scheduleName: string;
       workflowName: string;
       workflowClassName?: string;
+      objectName?: string;
+      objectID?: string;
       schedule: string;
       context?: unknown;
       automaticBackfill?: boolean;
       cronTimezone?: string;
       queueName?: string;
+      queuePartitionKey?: string;
       applicationName?: string;
       shardKey?: string;
     }>,
   ): Promise<void> {
     for (const sched of schedules) {
+      validateObjectOptions(sched);
       validateCrontab(sched.schedule);
       if (sched.cronTimezone) {
         validateTimezone(sched.cronTimezone);
@@ -1444,6 +1460,9 @@ export class DBOSClient {
           queueName: sched.queueName ?? null,
           applicationName: sched.applicationName ?? this.systemDatabase.appName,
           shardKey: sched.shardKey,
+          objectName: sched.objectName,
+          objectID: sched.objectID,
+          queuePartitionKey: sched.queuePartitionKey,
         });
       }
       await this.systemDatabase.applySchedules(internals);

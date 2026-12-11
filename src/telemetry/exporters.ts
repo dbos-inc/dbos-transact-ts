@@ -75,7 +75,7 @@ export class TelemetryExporter implements ITelemetryExporter {
     const exportLogs: ReadableLogRecord[] = [];
     signals.forEach((signal) => {
       if (isTraceSignal(signal)) {
-        exportSpans.push(signal as ReadableSpan);
+        exportSpans.push(signal);
       }
       if (isLogSignal(signal)) {
         exportLogs.push(signal as ReadableLogRecord);
