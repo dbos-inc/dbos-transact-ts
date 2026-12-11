@@ -92,7 +92,7 @@ import {
 } from './decorators';
 import {
   DurableObject,
-  DurableObjectClass,
+  RegistrableDurableObjectClass,
   DurableObjectConfig,
   getDurableObjectClass,
   getDurableObjectInfo,
@@ -2450,7 +2450,7 @@ export class DBOS {
    * @param config - The type's name, and its workflow and step methods with their configuration
    */
   static registerDurableObject<T extends DurableObject>(
-    cls: DurableObjectClass<T>,
+    cls: RegistrableDurableObjectClass<T>,
     config: DurableObjectConfig<T>,
   ): void {
     DBOS.#registerDurableObject(cls, config);
@@ -2463,7 +2463,7 @@ export class DBOS {
    * @param options - How its workflows and state are serialized when they name no format
    */
   static durableObject(name: string, options?: { serialization?: WorkflowSerializationFormat }) {
-    function clsdec<T extends DurableObjectClass>(ctor: T) {
+    function clsdec<T extends RegistrableDurableObjectClass>(ctor: T) {
       DBOS.#registerDurableObject(ctor, { name, serialization: options?.serialization });
     }
     return clsdec;
@@ -2490,7 +2490,10 @@ export class DBOS {
     }
   }
 
-  static #registerDurableObject<T extends DurableObject>(cls: DurableObjectClass<T>, config: DurableObjectConfig<T>) {
+  static #registerDurableObject<T extends DurableObject>(
+    cls: RegistrableDurableObjectClass<T>,
+    config: DurableObjectConfig<T>,
+  ) {
     ensureDBOSIsNotLaunched();
     const name = config.name;
     // Every check runs before anything changes, so a refused class is left untouched.
@@ -2560,7 +2563,7 @@ export class DBOS {
         if (!isOwn && !registeredBase) {
           const base = (c as { name: string }).name;
           throw new DBOSConflictingRegistrationError(
-            `Durable object ${name} inherits workflow ${base}.${op.name} from a class that is not a durable object: register ${base} as a durable object too, or list the method in ${name}'s registration`,
+            `Durable object ${name} inherits workflow ${base}.${op.name} from a class that is not a durable object: register ${base} as a durable object too`,
           );
         }
       }

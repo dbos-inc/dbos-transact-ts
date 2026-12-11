@@ -25,6 +25,10 @@ let pendingIdentity: { objectName: string; objectID: string } | undefined;
 export type DurableObjectClass<T extends DurableObject = DurableObject> = (new () => T) &
   Pick<typeof DurableObject, 'ref' | 'prototype'>;
 
+/** A class extending DurableObject that registration accepts: an abstract base too, whose subclasses inherit its workflows. */
+export type RegistrableDurableObjectClass<T extends DurableObject = DurableObject> = (abstract new () => T) &
+  Pick<typeof DurableObject, 'ref' | 'prototype'>;
+
 /** The names of a type's methods that return a promise. */
 export type AsyncMethodKeys<T> = {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -282,12 +286,13 @@ export function objectSerialization(cls: object): WorkflowSerializationFormat {
 }
 
 export function recordDurableObject(
-  cls: DurableObjectClass,
+  cls: RegistrableDurableObjectClass,
   name: string,
   serialization?: WorkflowSerializationFormat,
 ): void {
   objectInfoByClass.set(cls, { name, serialization });
-  objectClassesByName.set(name, cls);
+  // Abstract only to the compiler: rows name only the concrete types ref() builds.
+  objectClassesByName.set(name, cls as DurableObjectClass);
 }
 
 export function clearDurableObjects(): void {

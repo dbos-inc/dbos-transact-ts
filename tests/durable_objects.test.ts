@@ -243,6 +243,42 @@ class Store extends DurableObject {
   }
 }
 
+// An abstract registered base: its concrete subclasses inherit its workflow and fill in the rest.
+@DBOS.durableObject('AbstractGreeter')
+abstract class AbstractGreeter extends DurableObject {
+  @DBOS.workflow()
+  async greet(): Promise<string> {
+    return `${await this.salutation()}, ${this.objectID}`;
+  }
+
+  abstract salutation(): Promise<string>;
+}
+
+@DBOS.durableObject('EnglishGreeter')
+class EnglishGreeter extends AbstractGreeter {
+  async salutation(): Promise<string> {
+    return Promise.resolve('Hello');
+  }
+}
+
+@DBOS.durableObject('FrenchGreeter')
+class FrenchGreeter extends AbstractGreeter {
+  async salutation(): Promise<string> {
+    return Promise.resolve('Bonjour');
+  }
+}
+
+// Registered without decorators, as an abstract class.
+abstract class AbstractListed extends DurableObject {
+  async run(): Promise<string> {
+    return Promise.resolve(this.objectName);
+  }
+}
+DBOS.registerDurableObject(AbstractListed, { name: 'AbstractListed', workflows: { run: {} } });
+
+class ConcreteListed extends AbstractListed {}
+DBOS.registerDurableObject(ConcreteListed, { name: 'ConcreteListed' });
+
 // Workflows and state serialized as their object type sets, unless a method or write names its own.
 @DBOS.durableObject('PortableBox', { serialization: 'portable' })
 class PortableBox extends DurableObject {
@@ -392,6 +428,18 @@ describeUnlessSharded('durable object execution', () => {
       expect(await PlainOverride.ref('d').hello()).toBe('PlainOverride:d');
     });
     expect(await (await redispatchWorkflowById(plainID)).getResult()).toBe('PlainOverride:d');
+  });
+
+  test('subclasses of an abstract registered base inherit its workflows', async () => {
+    const wfid = randomUUID();
+    await DBOS.withNextWorkflowID(wfid, async () => {
+      expect(await EnglishGreeter.ref('ann').greet()).toBe('Hello, ann');
+    });
+    expect(await FrenchGreeter.ref('bea').greet()).toBe('Bonjour, bea');
+    // Recovery rebuilds the concrete subclass the row names.
+    expect(await (await redispatchWorkflowById(wfid)).getResult()).toBe('Hello, ann');
+    expect(await DBOS.getWorkflowStatus(wfid)).toMatchObject({ objectName: 'EnglishGreeter', objectID: 'ann' });
+    expect(await ConcreteListed.ref('c').run()).toBe('ConcreteListed');
   });
 
   test('a workflow ID in use on another object conflicts', async () => {
