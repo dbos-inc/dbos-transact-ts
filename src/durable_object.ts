@@ -49,7 +49,7 @@ export interface DurableObjectConfig<T extends DurableObject> {
 
 /** Options for writing durable object state. */
 export interface DurableObjectStateOptions {
-  /** How to serialize the values; the application's serializer if unset. */
+  /** How to serialize the values; if unset, the format the object's type was registered with, else the application's serializer. */
   serializationType?: WorkflowSerializationFormat;
 }
 

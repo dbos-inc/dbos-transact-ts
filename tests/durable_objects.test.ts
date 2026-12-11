@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import { ConfiguredInstance, DBOS, DBOSClient, DBOSConfig, Debouncer, DurableObject, StatusString } from '../src';
-import { DBOSJSON } from '../src/serialization';
+import { DBOSJSON, serializeFunctionInputOutput } from '../src/serialization';
+import { EventEmitter } from 'node:events';
 import { DBOSExecutor } from '../src/dbos-executor';
 import { getClientConfig } from '../src/utils';
 import { getFunctionRegistration } from '../src/decorators';
@@ -182,6 +183,24 @@ describe('durable object registration', () => {
     }).toThrow(/cannot also be named with @DBOS.className/);
   });
 
+  test('a round-tripped ref keeps its own live dependencies', async () => {
+    const peer = Emitting.ref('e');
+    // A listener added after construction, which the rebuilt ref's fresh emitter doesn't have.
+    peer.bus.on('data', () => undefined);
+    const roundTrip = async <T>(value: T) =>
+      (await serializeFunctionInputOutput(value, ['wf', '<arguments>'], DBOSJSON, undefined)).deserialized;
+    const rebuilt = [
+      await roundTrip(peer),
+      (await roundTrip({ nested: { peer } })).nested.peer,
+      (await roundTrip(new Map([['k', peer]]))).get('k')!,
+    ];
+    for (const ref of rebuilt) {
+      expect(ref.equals(peer)).toBe(true);
+      expect(ref).not.toBe(peer);
+      expect(() => ref.bus.emit('data')).not.toThrow();
+    }
+  });
+
   test('workflows must be instance methods on registered classes', () => {
     class StaticWorkflow extends DurableObject {
       @DBOS.workflow()
@@ -309,6 +328,12 @@ class NativeChild extends PortableBox {}
 
 // eslint-disable-next-line @typescript-eslint/unbound-method
 const portablePut = PortableBox.prototype.put;
+
+// A ref whose live dependency changes after construction.
+class Emitting extends DurableObject {
+  readonly bus = new EventEmitter();
+}
+DBOS.registerDurableObject(Emitting, { name: 'Emitting' });
 
 // Refs passed around as arguments, results, step outputs and state values.
 @DBOS.durableObject('Peer')

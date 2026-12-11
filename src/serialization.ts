@@ -243,6 +243,8 @@ function attachFunctionStubs(original: AnyObject, deserialized: AnyObject, path:
     const { o, d, p } = pairQueue.pop()!;
     if (seen.has(o)) continue;
     seen.add(o);
+    // ref() rebuilt this durable object, live dependencies and all, so nothing in it needs a stub.
+    if (Symbol.for('dbos.durableObject') in o) continue;
 
     // Collect function keys from the original
     for (const key of collectFunctionKeys(o)) {
