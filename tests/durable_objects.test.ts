@@ -828,6 +828,54 @@ describeUnlessSharded('durable object execution', () => {
   });
 });
 
+// Native state under an app serializer that keeps only JSON types.
+const plainJSON = {
+  name: () => 'custom_json',
+  stringify: (value: unknown) => JSON.stringify(value),
+  parse: (text: string | null | undefined): unknown => (text === null || text === undefined ? null : JSON.parse(text)),
+};
+const stamp = new Date('2026-01-01T12:30:00Z');
+
+@DBOS.durableObject('NativeStamp', { serialization: 'native' })
+class NativeStamp extends DurableObject {
+  @DBOS.workflow()
+  async read(): Promise<unknown[]> {
+    await this.state.set('when', stamp);
+    await this.state.set('label', 'plain', { serializationType: 'portable' });
+    return [await this.state.get('when'), await this.state.getMany(['when', 'label']), await this.state.get('label')];
+  }
+}
+
+describeUnlessSharded('durable object state under a custom serializer', () => {
+  beforeAll(async () => {
+    const config = generateDBOSTestConfig();
+    await setUpDBOSTestSysDb(config);
+    config.serializer = plainJSON;
+    DBOS.setConfig(config);
+    await DBOS.launch();
+  });
+
+  afterAll(async () => {
+    await DBOS.shutdown();
+  });
+
+  test('a natively stored value reads the same on replay', async () => {
+    const wfid = randomUUID();
+    const first = await DBOS.withNextWorkflowID(wfid, () => NativeStamp.ref('s').read());
+    expect(first).toEqual([stamp, { when: stamp, label: 'plain' }, 'plain']);
+    expect(await (await redispatchWorkflowById(wfid)).getResult()).toEqual(first);
+
+    // A read holding a native value is checkpointed natively; one without stays in the app's format.
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const { rows } = await sysdb.pool.query<{ function_name: string; serialization: string | null }>(
+      `SELECT function_name, serialization FROM "${sysdb.schemaName}".operation_outputs WHERE workflow_uuid = $1 ORDER BY function_id`,
+      [wfid],
+    );
+    const reads = rows.filter((r) => r.function_name.startsWith('DBOS.objectState.get')).map((r) => r.serialization);
+    expect(reads).toEqual([DBOSJSON.name(), DBOSJSON.name(), null]);
+  });
+});
+
 // Last: once registered, these classes refuse every launch.
 describe('durable object workflow shadowing', () => {
   test('launch refuses a registered override of an inherited workflow', async () => {

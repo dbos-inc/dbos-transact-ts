@@ -3,7 +3,7 @@ import { DBOS, runTransactionalInternalStep } from './dbos';
 import { DBOSExecutor } from './dbos-executor';
 import { ensureDBOSIsLaunched } from './decorators';
 import { DBOSError } from './error';
-import { deserializeValue, serializeValue } from './serialization';
+import { DBOSJSON, deserializeValue, serializeValue } from './serialization';
 import type { StepConfig } from './step';
 import type { ObjectStateRow, ObjectStateWrite } from './system_database';
 import type { WorkflowConfig, WorkflowSerializationFormat } from './workflow';
@@ -84,8 +84,8 @@ export class DurableObjectState {
   async get<T>(key: string, defaultValue?: T): Promise<T | undefined> {
     checkKey(key);
     // Recorded as whether the key was set, so a replay tells an unset key from a stored null.
-    const found = await this.#read('get', async (client) => {
-      const entry = (await this.#readEntries([key], client)).find(([k]) => k === key);
+    const found = await this.#read('get', async (client, sawNative) => {
+      const entry = (await this.#readEntries([key], client, sawNative)).find(([k]) => k === key);
       return entry ? { present: true, value: entry[1] } : { present: false };
     });
     return found.present ? (found.value as T) : defaultValue;
@@ -99,7 +99,7 @@ export class DurableObjectState {
     keys.forEach(checkKey);
     const wanted = [...keys];
     // Recorded as entries: a serialized object would drop a key such as __proto__ on replay.
-    const entries = await this.#read('getMany', (client) => this.#readEntries(wanted, client));
+    const entries = await this.#read('getMany', (client, sawNative) => this.#readEntries(wanted, client, sawNative));
     // fromEntries defines own properties, so a __proto__ key stays a key instead of setting the prototype.
     return Object.fromEntries(entries);
   }
@@ -137,20 +137,34 @@ export class DurableObjectState {
     await this.#write('clearAll', undefined, undefined, true, undefined);
   }
 
-  async #readEntries(keys: string[], client: PoolClient | undefined): Promise<[string, unknown][]> {
+  async #readEntries(
+    keys: string[],
+    client: PoolClient | undefined,
+    sawNative: () => void,
+  ): Promise<[string, unknown][]> {
     const rows = await getSystemDatabase().getObjectState(this.objectName, this.objectID, keys, client);
     const serializer = DBOSExecutor.globalInstance!.serializer;
     const entries: [string, unknown][] = [];
     for (const row of rows) {
+      if (row.serialization === DBOSJSON.name()) sawNative();
       entries.push([row.key, await deserializeValue(row.value, row.serialization, serializer)]);
     }
     return entries;
   }
 
-  #read<T>(op: string, read: (client: PoolClient | undefined) => Promise<T>): Promise<T> {
+  #read<T>(op: string, read: (client: PoolClient | undefined, sawNative: () => void) => Promise<T>): Promise<T> {
     ensureDBOSIsLaunched('durable object state');
+    let native = false;
     // In a workflow, the read and its checkpoint commit together; elsewhere it is a plain read.
-    return runTransactionalInternalStep(read, STATE_STEP + op);
+    // A native value is checkpointed natively: the app's serializer may not encode what it decoded to.
+    return runTransactionalInternalStep(
+      (client) =>
+        read(client, () => {
+          native = true;
+        }),
+      STATE_STEP + op,
+      () => (native ? DBOSJSON : undefined),
+    );
   }
 
   async #write(

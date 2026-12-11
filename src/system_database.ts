@@ -2734,6 +2734,8 @@ export class SystemDatabase {
     functionID: number,
     functionName: string,
     callback: (client: PoolClient) => Promise<string | null>,
+    // The format the callback's output was written in, read once it has run; undefined means the app's.
+    serialization?: () => string | undefined,
   ): Promise<SystemDatabaseStoredResult | undefined> {
     const startTime = Date.now();
     // The latest attempt's callback failure, told apart from a check or checkpoint failure.
@@ -2765,6 +2767,7 @@ export class SystemDatabase {
           Date.now(),
           {
             output,
+            serialization: serialization?.(),
           },
         );
         await client.query('COMMIT');

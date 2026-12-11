@@ -102,6 +102,7 @@ import {
 import { globalParams, INTERNAL_QUEUE_NAME, sleepConfig, sleepms } from './utils';
 import {
   DBOSJSON,
+  type DBOSSerializer,
   deserializeValue,
   JSONValue,
   registerSerializationRecipe,
@@ -643,6 +644,8 @@ export async function awaitRecordedResult<T>(
 export async function runTransactionalInternalStep<T>(
   callback: (client: PoolClient | undefined) => Promise<T>,
   funcName: string,
+  // The serializer to checkpoint the result with, read once the callback has run; undefined means the app's.
+  recordWith?: () => DBOSSerializer | undefined,
 ): Promise<T> {
   if (DBOS.isWithinWorkflow()) {
     if (DBOS.isInStep()) {
@@ -652,6 +655,7 @@ export async function runTransactionalInternalStep<T>(
       // Reserve the function ID synchronously, before any await.
       const functionID = functionIDGetIncrement();
       let freshResult: T;
+      let recordedWith: DBOSSerializer | undefined;
 
       const stored = await executor.systemDatabase.runTransactionalStep(
         DBOS.workflowID!,
@@ -659,8 +663,10 @@ export async function runTransactionalInternalStep<T>(
         funcName,
         async (client) => {
           freshResult = await callback(client);
-          return await executor.serializer.stringify(freshResult !== undefined ? freshResult : null);
+          recordedWith = recordWith?.();
+          return await (recordedWith ?? executor.serializer).stringify(freshResult !== undefined ? freshResult : null);
         },
+        () => recordedWith?.name(),
       );
 
       if (stored !== undefined) {
