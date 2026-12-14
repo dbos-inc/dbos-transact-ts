@@ -9,6 +9,7 @@ import { WorkflowQueue } from '../src/wfqueue';
 import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
 import { generateDBOSTestConfig, setUpDBOSTestSysDb, usingSharding } from './helpers';
 import { dbRetryConfig, sleepms } from '../src/utils';
+import { Client } from 'pg';
 
 const OTHER_APP = 'durability-other-app';
 
@@ -59,6 +60,42 @@ function failOnceInWorkflows(...names: string[]): Record<string, number> {
       return real(...args);
     });
   }
+  return remaining;
+}
+
+type Query = (this: Client, ...args: unknown[]) => unknown;
+
+/**
+ * Make a statement drop its connection once when a workflow runs it, on whichever connection that is:
+ * a write retries inside its own system database method. Returns the failures left.
+ */
+function failStatementOnceInWorkflows(
+  statements: Record<string, (text: string, params: unknown[]) => boolean>,
+): Record<string, number> {
+  const remaining: Record<string, number> = Object.fromEntries(Object.keys(statements).map((name) => [name, 1]));
+  const proto = Client.prototype as unknown as { query: Query };
+  const real = proto.query;
+  proto.query = function (this: Client, ...args: unknown[]) {
+    const [config, values] = args;
+    const text = typeof config === 'string' ? config : ((config as { text?: string } | undefined)?.text ?? '');
+    const params = Array.isArray(values) ? (values as unknown[]) : [];
+    const name = Object.keys(statements).find((n) => remaining[n] > 0 && statements[n](text, params));
+    if (name !== undefined && DBOS.isWithinWorkflow()) {
+      remaining[name]--;
+      const error = new Error('read ECONNRESET');
+      // pg's pool.query passes a callback.
+      const callback = args[args.length - 1];
+      if (typeof callback === 'function') {
+        process.nextTick(() => (callback as (e: Error) => void)(error));
+        return undefined;
+      }
+      return Promise.reject(error);
+    }
+    return real.apply(this, args);
+  };
+  restores.push(() => {
+    proto.query = real;
+  });
   return remaining;
 }
 
@@ -238,7 +275,14 @@ describe('api-durability', () => {
       true,
     );
     // Steps retry a dropped connection rather than record it as their result.
-    const remaining = failOnceInWorkflows('upsertQueue', 'listQueues', 'deleteQueue');
+    const remaining = failOnceInWorkflows('listQueues');
+    // By its first keyword: a sharded run tags statements with a comment after it.
+    const queueWrite = (verb: string, text: string, params: unknown[]) =>
+      text.trimStart().startsWith(verb) && text.includes('.queues') && params.includes(names.queue);
+    const dropped = failStatementOnceInWorkflows({
+      upsertQueue: (text, params) => queueWrite('INSERT', text, params),
+      deleteQueue: (text, params) => queueWrite('DELETE', text, params),
+    });
 
     const appName = executor.systemDatabase.appName;
     const expected = {
@@ -290,7 +334,8 @@ describe('api-durability', () => {
     const stepInfos = (await DBOS.listWorkflowSteps(handle.workflowID))!;
     expect(stepInfos[0].error).not.toBeNull();
     expect(stepInfos.slice(1).every((s) => s.error === null)).toBe(true);
-    expect(remaining).toEqual({ upsertQueue: 0, listQueues: 0, deleteQueue: 0 });
+    expect(remaining).toEqual({ listQueues: 0 });
+    expect(dropped).toEqual({ upsertQueue: 0, deleteQueue: 0 });
 
     // Outside a workflow the same calls fail fast instead of retrying.
     patchSysDb('listQueues', () => () => Promise.reject(new Error('read ECONNRESET')));
