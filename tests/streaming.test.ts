@@ -1482,6 +1482,52 @@ describe('dbos-streaming-tests', () => {
     }
   });
 
+  test('cancel-wakes-stream-reader', async () => {
+    // Cancelling the workflow a reader is blocked on wakes the read through a notification,
+    // rather than leaving it to notice the terminal status at the next poll. The poll interval
+    // is set far beyond the assertion window, with notifications on, so only the cancel's
+    // wakeup can end the read in time.
+    const streamKey = 'cancel_wake_stream';
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const idleWorkflow = DBOS.registerWorkflow(
+      async () => {
+        // Stay active and silent so the reader waits rather than draining to the end.
+        await released;
+      },
+      { name: 'cancel-wake-idle' },
+    );
+    await DBOS.launch();
+
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    sysdb.dbPollingIntervalStreamMs = 20000;
+
+    const wfid = randomUUID();
+    const handle = await DBOS.withNextWorkflowID(wfid, async () => {
+      return DBOS.startWorkflow(idleWorkflow, {})();
+    });
+    try {
+      const start = Date.now();
+      const read = (async () => {
+        // The stream is never written; the read ends when the workflow's cancel is observed.
+        for await (const _ of DBOS.readStream(wfid, streamKey)) {
+          // no values expected
+        }
+      })();
+      // Let the reader register its listener and take its first poll before cancelling.
+      await DBOS.sleepms(500);
+      await DBOS.cancelWorkflow(wfid);
+      await read;
+      expect(Date.now() - start).toBeLessThan(10000);
+    } finally {
+      release();
+      await handle.getResult().catch(() => {});
+    }
+  });
+
   test('read-stream-timeout', async () => {
     // The timeout is per value and the polling interval is per call. The writer stays active and
     // silent, so only the timeout can end a wait, and a value delivered in between restarts the
