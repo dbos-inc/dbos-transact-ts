@@ -646,9 +646,12 @@ export async function runTransactionalInternalStep<T>(
   funcName: string,
   // The serializer to checkpoint the result with, read once the callback has run; undefined means the app's.
   recordWith?: () => DBOSSerializer | undefined,
+  // Work outside the system database, run before the callback and, in a workflow, not on a replay.
+  before?: () => Promise<void>,
 ): Promise<T> {
   if (DBOS.isWithinWorkflow()) {
     if (DBOS.isInStep()) {
+      await before?.();
       return callback(undefined);
     } else if (DBOS.isInWorkflow()) {
       const executor = DBOSExecutor.globalInstance!;
@@ -667,6 +670,7 @@ export async function runTransactionalInternalStep<T>(
           return await (recordedWith ?? executor.serializer).stringify(freshResult !== undefined ? freshResult : null);
         },
         () => recordedWith?.name(),
+        before,
       );
 
       if (stored !== undefined) {
@@ -680,6 +684,7 @@ export async function runTransactionalInternalStep<T>(
       throw new DBOSInvalidWorkflowTransitionError(`Invalid call to \`${funcName}\` inside a \`transaction\``);
     }
   }
+  await before?.();
   return callback(undefined);
 }
 
@@ -1669,13 +1674,21 @@ export class DBOS {
     options?: ShardKeyOptions,
   ): Promise<void> {
     ensureDBOSIsLaunched('deleteWorkflows');
-    return bindShardKeys(
+    const caller = callingWorkflowID();
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    // Workflows deleted on the step's client, forgotten in this process once that transaction has committed.
+    let committed: string[] = [];
+    await bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       () =>
-        runInternalStep(async () => {
-          return DBOSExecutor.globalInstance!.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren);
+        runManagementStep(async (client) => {
+          const deleted = await sysdb.deleteWorkflows(workflowIDs, deleteChildren, caller, client);
+          if (client !== undefined) {
+            committed = deleted;
+          }
         }, 'DBOS.deleteWorkflow'),
     );
+    sysdb.forgetRunningWorkflows(committed);
   }
 
   /**

@@ -2736,8 +2736,22 @@ export class SystemDatabase {
     callback: (client: PoolClient) => Promise<string | null>,
     // The format the callback's output was written in, read once it has run; undefined means the app's.
     serialization?: () => string | undefined,
+    // Work outside the system database, run before the transaction opens and not on a replay.
+    before?: () => Promise<void>,
   ): Promise<SystemDatabaseStoredResult | undefined> {
     const startTime = Date.now();
+    if (before !== undefined) {
+      const recorded = await this.getOperationResultAndThrowIfCancelled(workflowID, functionID);
+      if (recorded !== undefined) {
+        return recorded;
+      }
+      try {
+        await before();
+      } catch (e) {
+        await this.recordOperationError(workflowID, functionID, functionName, startTime, e);
+        throw e;
+      }
+    }
     // The latest attempt's callback failure, told apart from a check or checkpoint failure.
     let callbackError: unknown = undefined;
     const attempt = async (): Promise<SystemDatabaseStoredResult | undefined> => {
@@ -3215,6 +3229,13 @@ export class SystemDatabase {
     }
 
     for (const wfid of allIds) {
+      this.#forgetRunningWorkflow(wfid);
+    }
+  }
+
+  /** Forget deleted workflows in this process's running map. */
+  forgetRunningWorkflows(workflowIDs: readonly string[]): void {
+    for (const wfid of workflowIDs) {
       this.#forgetRunningWorkflow(wfid);
     }
   }
