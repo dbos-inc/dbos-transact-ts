@@ -66,9 +66,10 @@ export async function forkWorkflow(
     queuePartitionKey?: string;
     replacementChildren?: Record<string, string>;
   } = {},
+  client?: PoolClient,
 ): Promise<string> {
   const newWorkflowID = options.newWorkflowID ?? randomUUID();
-  await sysdb.forkWorkflow(workflowID, startStep, { ...options, newWorkflowID });
+  await sysdb.forkWorkflow(workflowID, startStep, { ...options, newWorkflowID }, client);
   return newWorkflowID;
 }
 

@@ -1637,8 +1637,9 @@ export class DBOSExecutor {
       queuePartitionKey?: string;
       replacementChildren?: Record<string, string>;
     } = {},
+    client?: PoolClient,
   ): Promise<string> {
-    return forkWorkflow(this.systemDatabase, workflowID, startStep, options);
+    return forkWorkflow(this.systemDatabase, workflowID, startStep, options, client);
   }
 
   /** Clear the checkpoints of the data sources this execution called, committing only while it still owns the workflow. */
