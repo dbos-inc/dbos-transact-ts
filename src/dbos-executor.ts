@@ -1669,6 +1669,16 @@ export class DBOSExecutor {
     return rewindWorkflow(this.systemDatabase, [...transactionalDataSources.values()], workflowID, startStep, options);
   }
 
+  /** A rewind's work outside the system database, on every data source registered in this process. */
+  dropRewoundDataSourceCheckpoints(workflowID: string, startStep: number): Promise<void> {
+    return dropRewoundDataSourceCheckpoints(
+      this.systemDatabase,
+      [...transactionalDataSources.values()],
+      workflowID,
+      startStep,
+    );
+  }
+
   /** Rewind each workflow from its own start step, all or nothing. */
   rewindWorkflows(
     workflowIDs: string[],

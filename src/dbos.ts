@@ -1825,9 +1825,12 @@ export class DBOS {
     ensureDBOSIsLaunched('rewindWorkflow');
     const startStep = options?.startStep ?? 0;
     return await bindShardKeys([[workflowID, options?.shardKey]], async () => {
-      await runInternalStep(async () => {
-        return await DBOS.#executor.rewindWorkflow(workflowID, startStep, options ?? {});
-      }, 'DBOS.rewindWorkflow');
+      // Data source checkpoints live outside the system database, so they are dropped before its transaction opens.
+      await runManagementStep(
+        (client) => DBOS.#executor.systemDatabase.rewindWorkflow(workflowID, startStep, options ?? {}, client),
+        'DBOS.rewindWorkflow',
+        () => DBOS.#executor.dropRewoundDataSourceCheckpoints(workflowID, startStep),
+      );
       // The resolved key, so the handle also works outside this binding.
       return new RetrievedHandle<Awaited<T>>(workflowID, DBOS.#executor.systemDatabase.keyHint(workflowID));
     });

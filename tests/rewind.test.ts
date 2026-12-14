@@ -6,6 +6,7 @@ import {
   Event,
   retryUntilSuccess,
   recoverWorkflow,
+  reexecuteWorkflowById,
   localTestDatabaseUrl,
   testUnlessSharded,
   endTestPool,
@@ -376,6 +377,14 @@ const secondOnlyDSWorkflow = DBOS.registerWorkflow(
 );
 
 const idleWorkflow = DBOS.registerWorkflow(() => Promise.resolve('idle'), { name: 'idle_workflow' });
+
+const repairer = DBOS.registerWorkflow(
+  async (workflowID: string) => {
+    await DBOS.rewindWorkflow(workflowID, { startStep: 2, queueName: 'rewind_from_workflow_gate' });
+    return 'rewound';
+  },
+  { name: 'rewind_repairer' },
+);
 
 const rewindChild = DBOS.registerWorkflow(
   (value: number) => {
@@ -890,6 +899,91 @@ describe('rewind', () => {
     // The first transaction on each data source replayed, the second ran again.
     expect(await firstDS.rows()).toEqual(['a', 'c', 'c']);
     expect(await secondDS.rows()).toEqual(['b', 'd', 'd']);
+  });
+
+  // From a workflow, the checkpoints are dropped before the step's transaction opens; a replay of the
+  // recorded rewind neither drops them again nor checks the target, which the rewind left ENQUEUED.
+  test('rewind-from-a-workflow-drops-data-source-checkpoints-once', async () => {
+    keepCompletionCheckpoints();
+    const db = sysdb();
+    const inStepTransaction = new AsyncLocalStorage<boolean>();
+    const runStep = db.runTransactionalStep.bind(db);
+    jest
+      .spyOn(db, 'runTransactionalStep')
+      .mockImplementation((workflowID, functionID, functionName, callback, ...rest) =>
+        runStep(
+          workflowID,
+          functionID,
+          functionName,
+          (client) => inStepTransaction.run(true, () => callback(client)),
+          ...rest,
+        ),
+      );
+    const dropsInTransaction: boolean[] = [];
+    const deleteCheckpoints = firstDS.deleteCheckpoints.bind(firstDS);
+    jest.spyOn(firstDS, 'deleteCheckpoints').mockImplementation((...args) => {
+      dropsInTransaction.push(inStepTransaction.getStore() === true);
+      return deleteCheckpoints(...args);
+    });
+
+    const workflowID = randomUUID();
+    await DBOS.withNextWorkflowID(workflowID, async () => {
+      await expect(dsWorkflow()).resolves.toBe(1);
+    });
+    expect(await firstDS.checkpoints(workflowID)).toEqual([0, 2]);
+
+    const repairerID = randomUUID();
+    await pausedQueue('rewind_from_workflow_gate', async () => {
+      await expect(
+        DBOS.startWorkflow(repairer, { workflowID: repairerID })(workflowID).then((h) => h.getResult()),
+      ).resolves.toBe('rewound');
+      expect(await firstDS.checkpoints(workflowID)).toEqual([0]);
+      expect(dropsInTransaction).toEqual([false]);
+      expect((await statusRow(workflowID)).status).toBe(StatusString.ENQUEUED);
+
+      // Replay only the repairer: the target waits behind the gate.
+      await expect((await reexecuteWorkflowById(repairerID)).getResult()).resolves.toBe('rewound');
+      expect((await statusRow(workflowID)).status).toBe(StatusString.ENQUEUED);
+      expect((await DBOS.listWorkflowSteps(repairerID))?.map((s) => s.name)).toEqual(['DBOS.rewindWorkflow']);
+      expect(dropsInTransaction).toEqual([false]);
+    });
+
+    await expect(DBOS.retrieveWorkflow<number>(workflowID).getResult()).resolves.toBe(2);
+    expect(await firstDS.rows()).toEqual(['a', 'c', 'c']);
+  });
+
+  // A transient failure dropping the checkpoints from a workflow is retried, not recorded as the rewind step's error.
+  test('rewind-from-a-workflow-retries-a-transient-checkpoint-drop', async () => {
+    keepCompletionCheckpoints();
+    const deleteCheckpoints = firstDS.deleteCheckpoints.bind(firstDS);
+    let failures = 0;
+    jest.spyOn(firstDS, 'deleteCheckpoints').mockImplementation((...args) => {
+      if (failures === 0) {
+        failures += 1;
+        return Promise.reject(Object.assign(new Error('connection lost'), { code: 'ECONNRESET' }));
+      }
+      return deleteCheckpoints(...args);
+    });
+
+    const workflowID = randomUUID();
+    await DBOS.withNextWorkflowID(workflowID, async () => {
+      await expect(dsWorkflow()).resolves.toBe(1);
+    });
+    expect(await firstDS.checkpoints(workflowID)).toEqual([0, 2]);
+
+    const repairerID = randomUUID();
+    await pausedQueue('rewind_from_workflow_gate', async () => {
+      await expect(
+        DBOS.startWorkflow(repairer, { workflowID: repairerID })(workflowID).then((h) => h.getResult()),
+      ).resolves.toBe('rewound');
+      expect(failures).toBe(1);
+      expect(await firstDS.checkpoints(workflowID)).toEqual([0]);
+      const recorded = (await DBOS.listWorkflowSteps(repairerID))!;
+      expect(recorded.map((s) => s.name)).toEqual(['DBOS.rewindWorkflow']);
+      expect(recorded[0].error).toBeNull();
+    });
+
+    await expect(DBOS.retrieveWorkflow<number>(workflowID).getResult()).resolves.toBe(2);
   });
 
   //////////////////////////////////////////

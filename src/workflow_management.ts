@@ -103,6 +103,17 @@ export async function rewindWorkflow(
     queuePartitionKey?: string;
   } = {},
 ): Promise<void> {
+  await dropRewoundDataSourceCheckpoints(sysdb, dataSources, workflowID, startStep);
+  await sysdb.rewindWorkflow(workflowID, startStep, options);
+}
+
+/** A rewind's work outside the system database: drop the data sources' checkpoints from `startStep` on. */
+export async function dropRewoundDataSourceCheckpoints(
+  sysdb: SystemDatabase,
+  dataSources: readonly DataSourceTransactionHandler[],
+  workflowID: string,
+  startStep: number,
+): Promise<void> {
   if (startStep < 0) {
     throw new DBOSError(`startStep must be >= 0, got ${startStep}`);
   }
@@ -114,9 +125,9 @@ export async function rewindWorkflow(
     await checkRewindable(sysdb, workflowID);
   }
   for (const ds of withCheckpoints) {
-    await ds.deleteCheckpoints!(workflowID, startStep);
+    // Each delete is one transaction, retried on a transient database failure.
+    await sysdb.withDbRetry(() => ds.deleteCheckpoints!(workflowID, startStep));
   }
-  await sysdb.rewindWorkflow(workflowID, startStep, options);
 }
 
 /**
