@@ -315,12 +315,13 @@ async function targets(): Promise<Targets> {
 const manager = DBOS.registerWorkflow(
   async (t: Targets) => {
     await DBOS.registerQueue(t.queue);
-    await DBOS.setWorkflowDelay(t.delayed, { delaySeconds: 7200 });
-    await DBOS.setWorkflowPriority(t.delayed, 3);
-    await DBOS.updateWorkflowAttributes(t.delayed, { k: 'v' });
-    await DBOS.cancelWorkflow(t.delayed);
+    // Void calls resolve to undefined on both the first run and replay, even when the checkpoint stores null.
+    await expect(DBOS.setWorkflowDelay(t.delayed, { delaySeconds: 7200 })).resolves.toBeUndefined();
+    await expect(DBOS.setWorkflowPriority(t.delayed, 3)).resolves.toBeUndefined();
+    await expect(DBOS.updateWorkflowAttributes(t.delayed, { k: 'v' })).resolves.toBeUndefined();
+    await expect(DBOS.cancelWorkflow(t.delayed)).resolves.toBeUndefined();
     await DBOS.resumeWorkflow(t.cancelled);
-    await DBOS.cancelWorkflows([t.cancelled]);
+    await expect(DBOS.cancelWorkflows([t.cancelled])).resolves.toBeUndefined();
     await DBOS.resumeWorkflows([t.cancelled]);
     await DBOS.forkWorkflow(t.forked, 1);
     await DBOS.rewindWorkflow(t.rewound);

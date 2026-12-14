@@ -1512,7 +1512,7 @@ export class DBOS {
     if (priority < DBOS_QUEUE_MIN_PRIORITY || priority > DBOS_QUEUE_MAX_PRIORITY) {
       throw new DBOSInvalidQueuePriorityError(priority, DBOS_QUEUE_MIN_PRIORITY, DBOS_QUEUE_MAX_PRIORITY);
     }
-    return bindShardKeys([[workflowID, options?.shardKey]], () =>
+    await bindShardKeys([[workflowID, options?.shardKey]], () =>
       runManagementStep(
         (client) => DBOSExecutor.globalInstance!.systemDatabase.setWorkflowPriority(workflowID, priority, client),
         'DBOS.setWorkflowPriority',
@@ -1531,7 +1531,7 @@ export class DBOS {
     ensureDBOSIsLaunched('setWorkflowDelay');
     const delayUntilEpochMS = resolveDelayEpochMS(options);
     const shardKey = typeof options === 'object' ? options.shardKey : undefined;
-    return bindShardKeys([[workflowID, shardKey]], () =>
+    await bindShardKeys([[workflowID, shardKey]], () =>
       runManagementStep(
         (client) => DBOSExecutor.globalInstance!.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS, client),
         'DBOS.setWorkflowDelay',
@@ -1557,7 +1557,7 @@ export class DBOS {
     ensureDBOSIsLaunched('updateWorkflowAttributes');
     const merge = options?.merge ?? false;
     validateWorkflowAttributesUpdate(attributes, merge);
-    return bindShardKeys([[workflowID, options?.shardKey]], () =>
+    await bindShardKeys([[workflowID, options?.shardKey]], () =>
       runManagementStep(
         (client) =>
           DBOSExecutor.globalInstance!.systemDatabase.updateWorkflowAttributes(
@@ -1609,7 +1609,7 @@ export class DBOS {
   static async cancelWorkflows(workflowIDs: string[], options?: CancelWorkflowsOptions): Promise<void> {
     ensureDBOSIsLaunched('cancelWorkflows');
     const caller = callingWorkflowID();
-    return bindShardKeys(
+    await bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       () =>
         runManagementStep(
