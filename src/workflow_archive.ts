@@ -13,6 +13,21 @@ export interface WorkflowArchive {
   readonly archiveID: string;
 }
 
+/** Read the archived snapshot (workflowID, completedAt), returning its copy into `sysdb` on the given client's transaction or its own. */
+export async function readArchivedWorkflow(
+  sysdb: SystemDatabase,
+  archive: WorkflowArchive | undefined,
+  workflowID: string,
+  completedAt: number,
+): Promise<(client: PoolClient | undefined) => Promise<void>> {
+  if (archive === undefined) {
+    throw new DBOSWorkflowArchiveNotConfiguredError();
+  }
+  return await enterprise
+    .load(enterprise.WORKFLOW_ARCHIVE.description)
+    .readArchivedWorkflow(sysdb, archive, workflowID, completedAt);
+}
+
 /** Copy the archived snapshot (workflowID, completedAt) back into `sysdb`. */
 export async function importArchivedWorkflow(
   sysdb: SystemDatabase,
@@ -20,12 +35,9 @@ export async function importArchivedWorkflow(
   workflowID: string,
   completedAt: number,
 ): Promise<void> {
-  if (archive === undefined) {
-    throw new DBOSWorkflowArchiveNotConfiguredError();
-  }
-  await enterprise
-    .load(enterprise.WORKFLOW_ARCHIVE.description)
-    .importArchivedWorkflow(sysdb, archive, workflowID, completedAt);
+  await (
+    await readArchivedWorkflow(sysdb, archive, workflowID, completedAt)
+  )(undefined);
 }
 
 export const ARCHIVE_SHARDED_REFUSED = 'Workflow archiving is not supported on a sharded system database';

@@ -91,7 +91,7 @@ describe('enterprise-loader', () => {
       Suspend: class {},
       ExternalStorage: class {},
       Archiver: class {},
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     }));
     const created = jest.spyOn(systemDatabase, 'createSystemDatabase');
     const originalDomain = process.env.DBOS_DOMAIN;
@@ -168,7 +168,7 @@ describe('enterprise-loader', () => {
       Suspend: class {},
       ExternalStorage: class {},
       Archiver: class {},
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     }));
     const client = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
     try {
@@ -217,7 +217,7 @@ describe('enterprise-loader', () => {
       Suspend: class {},
       ExternalStorage: class {},
       Archiver: class {},
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     }));
     await expect(DBOSClient.create({ conductorKey: 'k', applicationName: 'a' })).rejects.toThrow(
       'Not connected to Conductor',
@@ -302,7 +302,7 @@ describe('enterprise-launch', () => {
       Suspend: class {},
       ExternalStorage: class {},
       Archiver: class {},
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     }));
 
     await DBOS.launch({ conductorKey: 'test-key', conductorURL: 'ws://127.0.0.1:1' });

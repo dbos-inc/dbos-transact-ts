@@ -87,9 +87,12 @@ function fakeEnterprise(): Partial<enterprise.Enterprise> {
     Suspend: class {} as unknown as enterprise.SuspendFactory,
     ExternalStorage: class {} as unknown as enterprise.ExternalStorageFactory,
     Archiver: FakeArchiver,
-    importArchivedWorkflow: (...args: unknown[]) => {
+    readArchivedWorkflow: (...args: unknown[]) => {
       Recorded.imports.push(args);
-      return Promise.resolve();
+      return Promise.resolve((client: unknown) => {
+        Recorded.imports.push([client]);
+        return Promise.resolve();
+      });
     },
   };
 }
@@ -321,17 +324,19 @@ describeUnlessSharded('workflow-archive-marking', () => {
     const executor = DBOSExecutor.globalInstance!;
     (executor as { workflowArchive: WorkflowArchive | undefined }).workflowArchive = fakeArchive;
 
+    // The snapshot is read, then copied in a transaction of its own.
     const handle = await DBOS.importArchivedWorkflow<number>(workflowID, 123);
-    expect(Recorded.imports).toEqual([[executor.systemDatabase, fakeArchive, workflowID, 123]]);
+    expect(Recorded.imports).toEqual([[executor.systemDatabase, fakeArchive, workflowID, 123], [undefined]]);
     expect(handle.workflowID).toBe(workflowID);
     await expect(handle.getResult()).resolves.toBe(1);
 
-    // Inside a workflow, the import is a step.
+    // Inside a workflow, the import is a step, copied on its transaction's client.
     const importer = await DBOS.startWorkflow(ArchiveWorkflows).importer(workflowID);
     await expect(importer.getResult()).resolves.toBe(workflowID);
     const steps = await DBOS.listWorkflowSteps(importer.workflowID);
     expect(steps?.map((s) => s.name)).toEqual(['DBOS.importArchivedWorkflow']);
-    expect(Recorded.imports).toHaveLength(2);
+    expect(Recorded.imports).toHaveLength(4);
+    expect(Recorded.imports[3][0]).toBeDefined();
 
     const client = await DBOSClient.create({
       systemDatabaseUrl: config.systemDatabaseUrl!,
@@ -340,7 +345,10 @@ describeUnlessSharded('workflow-archive-marking', () => {
     try {
       const clientHandle = await client.importArchivedWorkflow<number>(workflowID, 7);
       expect(clientHandle.workflowID).toBe(workflowID);
-      expect(Recorded.imports[2].slice(1)).toEqual([fakeArchive, workflowID, 7]);
+      expect(Recorded.imports.slice(4).map((args) => args.slice(-3))).toEqual([
+        [fakeArchive, workflowID, 7],
+        [undefined],
+      ]);
     } finally {
       await client.destroy();
     }

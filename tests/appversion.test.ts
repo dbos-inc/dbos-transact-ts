@@ -240,7 +240,7 @@ describe('test-app-version', () => {
       Suspend: class {} as unknown as enterprise.SuspendFactory,
       ExternalStorage: class {} as unknown as enterprise.ExternalStorageFactory,
       Archiver: class {} as unknown as enterprise.ArchiverFactory,
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     });
     try {
       // An empty DBOS__VMID is an unset one

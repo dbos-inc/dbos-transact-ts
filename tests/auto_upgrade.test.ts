@@ -103,7 +103,7 @@ describeUnlessSharded('auto-upgrade-launch', () => {
       Suspend: class {},
       ExternalStorage: class {},
       Archiver: class {},
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     }));
   });
 

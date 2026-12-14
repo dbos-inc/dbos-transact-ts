@@ -1785,11 +1785,17 @@ export class DBOS {
     completedAt: number,
   ): Promise<WorkflowHandle<Awaited<T>>> {
     ensureDBOSIsLaunched('importArchivedWorkflow');
-    await runInternalStep(async () => {
-      const executor = DBOS.#executor;
-      executor.logger.info(`Importing archived workflow: ${workflowID}`);
-      await importArchivedWorkflow(executor.systemDatabase, executor.workflowArchive, workflowID, completedAt);
-    }, 'DBOS.importArchivedWorkflow');
+    // The snapshot is read before the import's transaction opens.
+    let insert: ((client: PoolClient | undefined) => Promise<void>) | undefined;
+    await runManagementStep(
+      (client) => insert!(client),
+      'DBOS.importArchivedWorkflow',
+      async () => {
+        const executor = DBOS.#executor;
+        executor.logger.info(`Importing archived workflow: ${workflowID}`);
+        insert = await readArchivedWorkflow(executor.systemDatabase, executor.workflowArchive, workflowID, completedAt);
+      },
+    );
     return new RetrievedHandle<Awaited<T>>(workflowID);
   }
 
