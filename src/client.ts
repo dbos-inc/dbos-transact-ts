@@ -1065,7 +1065,9 @@ export class DBOSClient {
     }
     return bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
-      () => this.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren),
+      async () => {
+        await this.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren);
+      },
     );
   }
 

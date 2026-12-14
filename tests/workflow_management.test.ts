@@ -696,24 +696,20 @@ describe('workflow-management-tests', () => {
     const savedBackoff = { ...dbRetryConfig };
     dbRetryConfig.initialBackoffSec = 0.05;
     const targetID = randomUUID();
-    const pool = DBOSExecutor.globalInstance!.systemDatabase.pool;
-    const originalQuery = pool.query.bind(pool) as (text: unknown, params?: unknown) => Promise<unknown>;
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase as unknown as {
+      directChildrenTxn(client: unknown, ids: string[]): Promise<string[]>;
+    };
+    const original = sysdb.directChildrenTxn.bind(sysdb);
     let calls = 0;
-    // Fail the first child lookup for the target with a connection error.
-    const spy = jest.spyOn(pool, 'query').mockImplementation((text: unknown, params?: unknown) => {
-      const ids = Array.isArray(params) ? (params[0] as unknown) : undefined;
-      if (
-        typeof text === 'string' &&
-        text.includes('parent_workflow_id = ANY') &&
-        Array.isArray(ids) &&
-        ids.includes(targetID)
-      ) {
+    // Fail the first child lookup for the target, on the step's transaction, with a connection error.
+    const spy = jest.spyOn(sysdb, 'directChildrenTxn').mockImplementation((client, ids) => {
+      if (ids.includes(targetID)) {
         calls += 1;
         if (calls === 1) {
           return Promise.reject(Object.assign(new Error('connection lost'), { code: 'ECONNRESET' }));
         }
       }
-      return originalQuery(text, params);
+      return original(client, ids);
     });
     try {
       const handle = await DBOS.startWorkflow(cancelWithChildrenWorkflow)(targetID);

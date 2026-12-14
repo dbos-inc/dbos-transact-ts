@@ -207,6 +207,24 @@ export function rewindTargets(workflowIDs: readonly string[], startSteps: readon
   return new Map([...targets].sort(([a], [b]) => compareCodeUnits(a, b)));
 }
 
+/** Refuse a workflow acting on itself, which would take away the ownership its step record needs. */
+export function refuseSelfTarget(
+  callerWorkflowID: string | undefined,
+  workflowIDs: readonly string[],
+  action: 'cancel' | 'resume' | 'delete',
+  descendant: boolean = false,
+): void {
+  if (callerWorkflowID === undefined || !workflowIDs.includes(callerWorkflowID)) {
+    return;
+  }
+  if (descendant) {
+    throw new DBOSError(
+      `Workflow ${callerWorkflowID} cannot ${action} itself: the cascade from an ancestor reaches it`,
+    );
+  }
+  throw new DBOSError(`Workflow ${callerWorkflowID} cannot ${action} itself`);
+}
+
 /** Renews a held background job lock in place, so it is never free mid-hold; rejects if the lock was lost. */
 export type BackgroundJobRenew = () => Promise<void>;
 
@@ -2348,29 +2366,34 @@ export class SystemDatabase {
     statement: string,
     params: unknown[],
     returning: string[] = [],
+    client?: ClientBase,
   ): Promise<T[]> {
     if (!(await this.#wakesResultWaiters())) {
       const sql = returning.length ? `${statement} RETURNING ${returning.join(', ')}` : statement;
-      return (await this.pool.query<T>(sql, params)).rows;
+      return (await (client ?? this.pool).query<T>(sql, params)).rows;
     }
-    const client = await this.connect();
-    try {
-      return await this.inTransaction(client, async () => {
-        const { rows } = await client.query<T & { workflow_uuid: string; result_waiter_ids: string[] | null }>(
-          `${statement} RETURNING ${[...new Set([...returning, 'workflow_uuid', 'result_waiter_ids'])].join(', ')}`,
-          params,
+    const completeAndWake = async (c: ClientBase) => {
+      const { rows } = await c.query<T & { workflow_uuid: string; result_waiter_ids: string[] | null }>(
+        `${statement} RETURNING ${[...new Set([...returning, 'workflow_uuid', 'result_waiter_ids'])].join(', ')}`,
+        params,
+      );
+      for (const row of rows) {
+        if (!row.result_waiter_ids?.length) continue;
+        await c.query(
+          `UPDATE "${this.schemaName}".workflow_status SET ${this.#wakeSet('$2::text')} WHERE workflow_uuid = ANY($1::text[])`,
+          [row.result_waiter_ids, resultSuspendKey(row.workflow_uuid)],
         );
-        for (const row of rows) {
-          if (!row.result_waiter_ids?.length) continue;
-          await client.query(
-            `UPDATE "${this.schemaName}".workflow_status SET ${this.#wakeSet('$2::text')} WHERE workflow_uuid = ANY($1::text[])`,
-            [row.result_waiter_ids, resultSuspendKey(row.workflow_uuid)],
-          );
-        }
-        return rows;
-      });
+      }
+      return rows;
+    };
+    if (client !== undefined) {
+      return await completeAndWake(client);
+    }
+    const own = await this.connect();
+    try {
+      return await this.inTransaction(own, () => completeAndWake(own));
     } finally {
-      client.release();
+      own.release();
     }
   }
 
@@ -2893,7 +2916,34 @@ export class SystemDatabase {
     return await this.withDbRetry(() => this.pool.query<T>(text, params));
   }
 
-  async #cancelWorkflows(workflowIDs: string[]): Promise<void> {
+  // ==================== Workflow Management ====================
+  async cancelWorkflows(
+    workflowIDs: string[],
+    cancelChildren: boolean = false,
+    callerWorkflowID?: string,
+    client?: PoolClient,
+  ): Promise<void> {
+    // Cascade level by level in one transaction, cancelling each level before reading its children.
+    await this.#inTransactionOn(client, async (c) => {
+      const visited = new Set<string>(workflowIDs);
+      let frontier = workflowIDs;
+      let descendant = false;
+      while (frontier.length > 0) {
+        refuseSelfTarget(callerWorkflowID, frontier, 'cancel', descendant);
+        await this.#cancelWorkflows(c, frontier);
+        if (!cancelChildren) {
+          return;
+        }
+        frontier = (await this.directChildrenTxn(c, frontier)).filter((id) => !visited.has(id));
+        for (const id of frontier) {
+          visited.add(id);
+        }
+        descendant = true;
+      }
+    });
+  }
+
+  async #cancelWorkflows(client: PoolClient, workflowIDs: string[]): Promise<void> {
     // Unless already complete or cancelled: a repeat cancel would restamp completion.
     const params: unknown[] = [StatusString.CANCELLED, StatusString.SUCCESS, StatusString.ERROR];
     await this.#completeWakingWaiters(
@@ -2905,6 +2955,8 @@ export class SystemDatabase {
        WHERE ${this.wfIn(undefined, workflowIDs, params)}
          AND status NOT IN ($1, $2, $3)`,
       params,
+      [],
+      client,
     );
   }
 
@@ -2914,14 +2966,18 @@ export class SystemDatabase {
     await this.ownKey(workflowID, undefined, () => this.#checkIfCanceled(this.pool, workflowID));
   }
 
-  @dbRetry()
-  async resumeWorkflows(workflowIDs: string[], queueName?: string, queuePartitionKey?: string): Promise<void> {
-    const client = await this.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+  async resumeWorkflows(
+    workflowIDs: string[],
+    queueName?: string,
+    queuePartitionKey?: string,
+    callerWorkflowID?: string,
+    client?: PoolClient,
+  ): Promise<void> {
+    refuseSelfTarget(callerWorkflowID, workflowIDs, 'resume');
+    await this.#inTransactionOn(client, async (c) => {
       // Check existence separately: a zero-row update also means "already complete", a legal no-op.
       const existingParams: unknown[] = [];
-      const { rows } = await client.query<{ workflow_uuid: string }>(
+      const { rows } = await c.query<{ workflow_uuid: string }>(
         `SELECT workflow_uuid FROM "${this.schemaName}".workflow_status WHERE ${this.wfIn(undefined, workflowIDs, existingParams)}`,
         existingParams,
       );
@@ -2939,7 +2995,7 @@ export class SystemDatabase {
         INTERNAL_QUEUE_NAME,
         queuePartitionKey ?? null,
       ];
-      await client.query(
+      await c.query(
         `UPDATE "${this.schemaName}".workflow_status
          SET status = $1, owner_xid = NULL, queue_name = COALESCE($2::text, queue_name, $5::text),
              queue_partition_key = COALESCE($6::text, queue_partition_key), recovery_attempts = 0,
@@ -2951,14 +3007,7 @@ export class SystemDatabase {
            AND status NOT IN ($3, $4)`,
         updateParams,
       );
-      await client.query('COMMIT');
-    } catch (e) {
-      // Swallowed: a rollback failure must not mask why we are rolling back.
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw e;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async setWorkflowPriority(workflowID: string, priority: number, client?: PoolClient): Promise<void> {
@@ -3184,35 +3233,37 @@ export class SystemDatabase {
     return [...descendants];
   }
 
-  /** Delete workflows and all associated data, and with deleteChildren every workflow they started, recursively. */
-  async deleteWorkflows(workflowIDs: string[], deleteChildren: boolean = false): Promise<void> {
-    if (!deleteChildren) {
-      await this.deleteWorkflowsInternal(workflowIDs);
-      return;
-    }
+  /** Delete workflows and all associated data, and with deleteChildren every workflow they started, recursively, returning the IDs deleted. */
+  async deleteWorkflows(
+    workflowIDs: string[],
+    deleteChildren: boolean = false,
+    callerWorkflowID?: string,
+    client?: PoolClient,
+  ): Promise<string[]> {
     // Delete each level before reading its children, so a racing child start fails.
-    const deleted = await this.withDbRetry(async () => {
-      const client = await this.connect();
-      try {
-        return await this.inTransaction(client, async () => {
-          const visited = new Set<string>(workflowIDs);
-          let level = [...workflowIDs];
-          while (level.length > 0) {
-            await this.deleteWorkflowRows(client, level);
-            level = (await this.directChildrenTxn(client, level)).filter((id) => !visited.has(id));
-            for (const id of level) {
-              visited.add(id);
-            }
-          }
-          return [...visited];
-        });
-      } finally {
-        client.release();
+    const deleted = await this.#inTransactionOn(client, async (c) => {
+      const visited = new Set<string>(workflowIDs);
+      let level = [...workflowIDs];
+      let descendant = false;
+      while (level.length > 0) {
+        refuseSelfTarget(callerWorkflowID, level, 'delete', descendant);
+        await this.deleteWorkflowRows(c, level);
+        if (!deleteChildren) {
+          break;
+        }
+        level = (await this.directChildrenTxn(c, level)).filter((id) => !visited.has(id));
+        for (const id of level) {
+          visited.add(id);
+        }
+        descendant = true;
       }
+      return [...visited];
     });
-    for (const wfid of deleted) {
-      this.#forgetRunningWorkflow(wfid);
+    // Given a client, its owner forgets them once its transaction commits: a rollback leaves the workflows in place.
+    if (client === undefined) {
+      this.forgetRunningWorkflows(deleted);
     }
+    return deleted;
   }
 
   @dbRetry()
