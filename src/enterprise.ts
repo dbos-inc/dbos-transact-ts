@@ -5,7 +5,7 @@
 // project. Its license (https://www.dbos.dev/conductor-license) forbids modifying it, and makes disabling
 // or circumventing the entitlement checks here a material breach.
 
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { DBOSExecutor } from './dbos-executor';
 import { DBOSInitializationError } from './error';
 import type { ExternalObjectRef, ExternalStore } from './external_storage';

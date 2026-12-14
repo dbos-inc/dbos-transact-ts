@@ -1,5 +1,5 @@
 import { DBOSExecutor } from './dbos-executor';
-import { Pool, PoolClient, Notification, Client, PoolConfig, ClientBase, QueryResultRow } from 'pg';
+import { Pool, PoolClient, Notification, Client, PoolConfig, ClientBase, QueryResult, QueryResultRow } from 'pg';
 import type { DatabaseError } from 'pg';
 import {
   DBOSWorkflowConflictError,

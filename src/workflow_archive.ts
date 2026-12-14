@@ -4,6 +4,7 @@
 import * as enterprise from './enterprise';
 import { DBOSError, DBOSWorkflowArchiveNotConfiguredError } from './error';
 import type { SystemDatabase } from './system_database';
+import type { PoolClient } from 'pg';
 
 /**
  * Where completed workflows are archived, such as the enterprise package's Parquet archive.

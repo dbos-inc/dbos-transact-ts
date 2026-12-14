@@ -101,6 +101,7 @@ import { DynamicSchedulerLoop } from './scheduler/scheduler';
 import * as crypto from 'crypto';
 import {
   deleteCompletedDataSourceCheckpoints,
+  dropRewoundDataSourceCheckpoints,
   forkWorkflow,
   listQueuedWorkflows,
   listWorkflows,
@@ -113,7 +114,7 @@ import {
 } from './workflow_management';
 import { maskDatabaseUrl } from './database_utils';
 import type { DataSourceTransactionHandler } from './datasource';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 interface DBOSNull {}

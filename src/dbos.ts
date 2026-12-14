@@ -150,7 +150,7 @@ import { enqueueWorkflowWithOptions } from './enqueue_workflow';
 import type { EnqueueWorkflowOptions } from './enqueue_options';
 import assert from 'node:assert';
 import { bindShardKeys } from './shard_keys';
-import { importArchivedWorkflow } from './workflow_archive';
+import { readArchivedWorkflow } from './workflow_archive';
 
 type AnyConstructor = new (...args: unknown[]) => object;
 

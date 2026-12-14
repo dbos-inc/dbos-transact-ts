@@ -2,6 +2,7 @@ import type { ShardKeyColumns, SystemDatabase, WorkflowStatusInternal } from './
 import { rewindableStatus, rewindTargets } from './system_database';
 import type { StepInfo, WorkflowStatus, GetWorkflowsInput, ListWorkflowStepsOptions } from './workflow';
 import type { DataSourceTransactionHandler } from './datasource';
+import type { PoolClient } from 'pg';
 import { DBOSError, DBOSWorkflowConflictError } from './error';
 import { DBOSSerializer, safeParse, safeParseError, safeParsePositionalArgs } from './serialization';
 import { randomUUID } from 'node:crypto';
