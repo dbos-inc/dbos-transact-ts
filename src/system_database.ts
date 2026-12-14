@@ -2866,25 +2866,31 @@ export class SystemDatabase {
     }
   }
 
-  // ==================== Workflow Management ====================
-  @dbRetry()
-  async cancelWorkflows(workflowIDs: string[], cancelChildren: boolean = false): Promise<void> {
-    if (!cancelChildren) {
-      await this.#cancelWorkflows(workflowIDs);
-      return;
+  /** Run `fn` on `client`, joining its transaction, or given none in a retried transaction of its own. */
+  async #inTransactionOn<T>(client: PoolClient | undefined, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    if (client !== undefined) {
+      return await fn(client);
     }
-
-    // Cascade cancellation to child workflows level by level.
-    const visited = new Set<string>(workflowIDs);
-    let frontier = workflowIDs;
-    while (frontier.length > 0) {
-      await this.#cancelWorkflows(frontier);
-      const children = await this.getDirectChildren(frontier);
-      frontier = children.filter((id) => !visited.has(id));
-      for (const id of frontier) {
-        visited.add(id);
+    return await this.withDbRetry(async () => {
+      const own = await this.connect();
+      try {
+        return await this.inTransaction(own, () => fn(own));
+      } finally {
+        own.release();
       }
+    });
+  }
+
+  /** Run one statement on `client`, joining its transaction, or given none on the pool, retried. */
+  async #queryOn<T extends QueryResultRow>(
+    client: PoolClient | undefined,
+    text: string,
+    params: unknown[],
+  ): Promise<QueryResult<T>> {
+    if (client !== undefined) {
+      return await client.query<T>(text, params);
     }
+    return await this.withDbRetry(() => this.pool.query<T>(text, params));
   }
 
   async #cancelWorkflows(workflowIDs: string[]): Promise<void> {
@@ -2955,9 +2961,10 @@ export class SystemDatabase {
     }
   }
 
-  async setWorkflowPriority(workflowID: string, priority: number): Promise<void> {
+  async setWorkflowPriority(workflowID: string, priority: number, client?: PoolClient): Promise<void> {
     const params: unknown[] = [priority, StatusString.ENQUEUED, StatusString.DELAYED];
-    await this.pool.query(
+    await this.#queryOn(
+      client,
       `UPDATE "${this.schemaName}".workflow_status
        SET priority = $1, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
        WHERE ${this.wf(undefined, workflowID, params)}
@@ -2966,10 +2973,10 @@ export class SystemDatabase {
     );
   }
 
-  @dbRetry()
-  async setWorkflowDelay(workflowID: string, delayUntilEpochMS: number): Promise<void> {
+  async setWorkflowDelay(workflowID: string, delayUntilEpochMS: number, client?: PoolClient): Promise<void> {
     const params: unknown[] = [delayUntilEpochMS, StatusString.DELAYED];
-    await this.pool.query(
+    await this.#queryOn(
+      client,
       `UPDATE "${this.schemaName}".workflow_status
        SET delay_until_epoch_ms = $1, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
        WHERE ${this.wf(undefined, workflowID, params)}
@@ -2983,12 +2990,12 @@ export class SystemDatabase {
    * With `merge`, write the given top-level keys and delete the `remove` keys instead, keeping every other key.
    * All or nothing: if any workflow is missing, throw naming every missing ID and change nothing.
    */
-  @dbRetry()
   async updateWorkflowAttributes(
     workflowIDs: string | readonly string[],
     attributes: Record<string, unknown> | null,
     merge: boolean = false,
     remove: readonly string[] = [],
+    client?: PoolClient,
   ): Promise<void> {
     validateWorkflowAttributesUpdate(attributes, merge);
     if (remove.length > 0 && !merge) {
@@ -3008,29 +3015,18 @@ export class SystemDatabase {
       params.push(remove);
       value = `(CASE WHEN jsonb_typeof(attributes) = 'object' THEN attributes ELSE '{}'::jsonb END || $1::jsonb) - $2::text[]`;
     }
-    const client = await this.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-      const { rows } = await client.query<{ workflow_uuid: string }>(
-        `UPDATE "${this.schemaName}".workflow_status
+    const update = `UPDATE "${this.schemaName}".workflow_status
          SET attributes = ${value}, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
          WHERE ${this.wfIn(undefined, ids, params)}
-         RETURNING workflow_uuid`,
-        params,
-      );
+         RETURNING workflow_uuid`;
+    await this.#inTransactionOn(client, async (c) => {
+      const { rows } = await c.query<{ workflow_uuid: string }>(update, params);
       const updated = new Set(rows.map((r) => r.workflow_uuid));
       const missing = ids.filter((id) => !updated.has(id));
       if (missing.length > 0) {
         throw new DBOSNonExistentWorkflowsError(missing);
       }
-      await client.query('COMMIT');
-    } catch (e) {
-      // Swallowed: a rollback failure must not mask why we are rolling back.
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw e;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   /**
@@ -3285,29 +3281,23 @@ export class SystemDatabase {
       queueName?: string;
       queuePartitionKey?: string;
     } = {},
+    client?: PoolClient,
   ): Promise<void> {
     // Function IDs start at 0 in this SDK, so 0 is the whole history, not an error.
     if (startStep < 0) {
       throw new DBOSError(`startStep must be >= 0, got ${startStep}`);
     }
 
-    const client = await this.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    // Retries only transient errors: a refusal (missing, running, changed status) is the answer.
+    await this.#inTransactionOn(client, async (c) => {
       const statusParams: unknown[] = [];
-      const { rows } = await client.query<{ status: string }>(
+      const { rows } = await c.query<{ status: string }>(
         `SELECT status FROM "${this.schemaName}".workflow_status WHERE ${this.wf(undefined, workflowID, statusParams)}`,
         statusParams,
       );
       const status = rewindableStatus(workflowID, rows[0]?.status);
-      await this.rewindWorkflowTxn(client, workflowID, startStep, status, options);
-      await client.query('COMMIT');
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw e;
-    } finally {
-      client.release();
-    }
+      await this.rewindWorkflowTxn(c, workflowID, startStep, status, options);
+    });
   }
 
   /** Rewind each workflow from its own start step, all or nothing in one transaction. */
@@ -3477,9 +3467,10 @@ export class SystemDatabase {
       queuePartitionKey?: string;
       replacementChildren?: Record<string, string>;
     } = {},
+    client?: PoolClient,
   ): Promise<string> {
     const newWorkflowID = options.newWorkflowID ?? randomUUID();
-    const result = await this.bulkForkWorkflows([workflowID], [newWorkflowID], [startStep], options);
+    const result = await this.bulkForkWorkflows([workflowID], [newWorkflowID], [startStep], options, client);
     return result[0];
   }
 
@@ -3494,6 +3485,7 @@ export class SystemDatabase {
       queuePartitionKey?: string;
       replacementChildren?: Record<string, string>;
     } = {},
+    txnClient?: PoolClient,
   ): Promise<string[]> {
     if (originalWorkflowIDs.length === 0) {
       return [];
@@ -3502,10 +3494,8 @@ export class SystemDatabase {
       throw new Error('originalWorkflowIDs, forkedWorkflowIDs, and startSteps must have the same length');
     }
 
-    const client = await this.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-
+    // Retries only transient errors: a refusal, such as a missing original, is the answer.
+    return await this.#inTransactionOn(txnClient, async (client) => {
       // Fetch the status of all original workflows inside the transaction.
       const statusParams: unknown[] = [];
       const { rows: statusRows } = await client.query<workflow_status>(
@@ -3740,14 +3730,8 @@ export class SystemDatabase {
         );
       }
 
-      await client.query('COMMIT');
       return forkedWorkflowIDs;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   // ==================== Awaiting Workflows ====================
@@ -6247,9 +6231,12 @@ export class SystemDatabase {
    * The latest version registered by an application. Defaults to this handle's, so a
    * caller acting for another one — firing its schedule — must name it.
    */
-  @dbRetry()
-  async getLatestApplicationVersion(applicationName?: string): Promise<VersionInfo> {
-    const latest = await this.#latestApplicationVersion(this.pool, applicationName ?? this.appName);
+  async getLatestApplicationVersion(applicationName?: string, client?: PoolClient): Promise<VersionInfo> {
+    const owner = applicationName ?? this.appName;
+    const latest =
+      client !== undefined
+        ? await this.#latestApplicationVersion(client, owner)
+        : await this.withDbRetry(() => this.#latestApplicationVersion(this.pool, owner));
     if (latest === undefined) {
       throw new DBOSInitializationError('No application versions found');
     }
@@ -6260,7 +6247,8 @@ export class SystemDatabase {
 
   async getQueue(name: string, client?: PoolClient): Promise<QueueRecord | null> {
     const params: unknown[] = [name];
-    const { rows } = await (client ?? this.pool).query<queues>(
+    const { rows } = await this.#queryOn<queues>(
+      client,
       `SELECT ${QUEUE_COLUMNS}
          FROM "${this.schemaName}".queues
         WHERE ${this.global(undefined, params)} AND name = $1`,
@@ -6285,9 +6273,10 @@ export class SystemDatabase {
     return rows.map(queueRecordFromRow);
   }
 
-  async deleteQueue(name: string): Promise<void> {
+  async deleteQueue(name: string, client?: PoolClient): Promise<void> {
     const params: unknown[] = [name];
-    await this.pool.query(
+    await this.#queryOn(
+      client,
       `DELETE FROM "${this.schemaName}".queues WHERE ${this.global(undefined, params)} AND name = $1`,
       params,
     );
@@ -6315,7 +6304,7 @@ export class SystemDatabase {
   /** Returns true iff this call inserted a new row (i.e. the queue did not
    * previously exist). False if the row already existed, regardless of
    * whether it was updated. */
-  async upsertQueue(record: QueueRecord, updateExisting: boolean): Promise<boolean> {
+  async upsertQueue(record: QueueRecord, updateExisting: boolean, txnClient?: PoolClient): Promise<boolean> {
     const now = Date.now();
     const onConflict = updateExisting
       ? `ON CONFLICT (${this.keyConflict('name')}) DO UPDATE SET
@@ -6335,9 +6324,7 @@ export class SystemDatabase {
           application_name = COALESCE("${this.schemaName}".queues.application_name, EXCLUDED.application_name)`
       : `ON CONFLICT (${this.keyConflict('name')}) DO NOTHING`;
     const owner = record.applicationName ?? this.appName;
-    const client = await this.connect();
-    try {
-      await client.query('BEGIN');
+    return await this.#inTransactionOn(txnClient, async (client) => {
       const existedParams: unknown[] = [record.name];
       const existed = await client.query<{ name: string }>(
         `SELECT name FROM "${this.schemaName}".queues WHERE ${this.global(undefined, existedParams)} AND name = $1`,
@@ -6378,14 +6365,8 @@ export class SystemDatabase {
       );
       // Read back, since the guard above is silent about why it declined to claim.
       await this.#resolveRowOwner(client, 'queues', 'name', record.name, owner, 'Queue');
-      await client.query('COMMIT');
       return existed.rowCount === 0;
-    } catch (e) {
-      await client.query('ROLLBACK');
-      throw e;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   // ==================== Application Rename ====================
