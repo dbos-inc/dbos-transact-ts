@@ -50,11 +50,6 @@ function isPostgresJsConnectionLost(error: unknown): boolean {
   return typeof code === 'string' && POSTGRES_JS_CONNECTION_LOST.has(code);
 }
 
-// postgres.js defines `query` on every error a query rejects with, socket errors included.
-function isPostgresJsQueryError(error: unknown): boolean {
-  return !!error && typeof error === 'object' && 'query' in error;
-}
-
 function sqlExecutor(sql: Sql | postgres.TransactionSql): DataSourceSQLExecutor {
   return async (text) => await sql.unsafe(text);
 }
@@ -209,7 +204,8 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
         return result as Return;
       },
       isDriverRetriable: isPostgresJsConnectionLost,
-      isDriverQueryError: isPostgresJsQueryError,
+      // `sql.begin` rejects as soon as its connection closes, without waiting for the user function.
+      mayAbandonFunction: true,
     });
   }
 }

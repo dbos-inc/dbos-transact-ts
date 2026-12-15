@@ -389,6 +389,8 @@ export interface DataSourceTransactionOptions<Return> {
   isDriverQueryError?: (error: unknown) => boolean;
   /** The database error a driver hides outside the cause chain, if any. */
   unwrapDriverError?: (error: unknown) => unknown;
+  /** Set when the driver can fail a transaction while its user function still runs, so a retry could overlap it. */
+  mayAbandonFunction?: boolean;
 }
 
 /** Where a transaction attempt was when it failed: 'body' is the user function, 'commit' is after it returned. */
@@ -405,6 +407,7 @@ function transactionRetryKind<Return>(
   if (errors.some(isPGRetriableTransactionError)) return 'serialization';
   // A commit cut off without a recorded outcome may have landed, so running the transaction again could apply it twice.
   if (phase === 'commit' && !options.saveResults && !options.readOnly) return undefined;
+  if (phase === 'body' && options.mayAbandonFunction) return undefined;
   if (
     errors.some(
       (e) =>
