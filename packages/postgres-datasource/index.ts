@@ -55,11 +55,26 @@ function isPostgresJsQueryError(error: unknown): boolean {
   return !!error && typeof error === 'object' && 'query' in error;
 }
 
+// The transaction client's methods that run queries; its other members, such as `typed`, only build values.
+const QUERY_METHODS = new Set<PropertyKey>(['unsafe', 'file', 'notify', 'savepoint']);
+
 // `sql.begin` gives up on a lost connection without waiting for its callback, whose later queries would reach the
 // reused connection; once the transaction has ended, its client refuses them instead.
 function fenceTransactionClient(client: postgres.TransactionSql, isOpen: () => boolean): postgres.TransactionSql {
+  const ended = () => new Error('This transaction has already ended; its connection was lost');
   const check = () => {
-    if (!isOpen()) throw new Error('This transaction has already ended; its connection was lost');
+    if (!isOpen()) throw ended();
+  };
+  // postgres.js sends a query only once it is awaited, so a query made earlier is checked again then.
+  const fenceQuery = (result: unknown) => {
+    const query = result as { handler?: unknown; reject?: unknown } | null;
+    if (query && typeof query.handler === 'function' && typeof query.reject === 'function') {
+      const send = query.handler as ((q: unknown) => unknown) & { debug?: unknown };
+      const reject = query.reject as (error: Error) => void;
+      const fenced = (q: unknown) => (isOpen() ? send(q) : reject(ended()));
+      query.handler = Object.assign(fenced, { debug: send.debug });
+    }
+    return result;
   };
   // A savepoint hands its callback a client of its own, which needs the same fence.
   const fenceCallbacks = (args: unknown[]) =>
@@ -72,14 +87,14 @@ function fenceTransactionClient(client: postgres.TransactionSql, isOpen: () => b
   return new Proxy(client, {
     apply(target, thisArg, args: unknown[]) {
       check();
-      return Reflect.apply(target, thisArg, args) as unknown;
+      return fenceQuery(Reflect.apply(target, thisArg, args));
     },
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver) as unknown;
-      if (typeof value !== 'function') return value;
+      if (typeof value !== 'function' || !QUERY_METHODS.has(prop)) return value;
       return (...args: unknown[]) => {
         check();
-        return Reflect.apply(value, target, prop === 'savepoint' ? fenceCallbacks(args) : args) as unknown;
+        return fenceQuery(Reflect.apply(value, target, prop === 'savepoint' ? fenceCallbacks(args) : args));
       };
     },
   });
