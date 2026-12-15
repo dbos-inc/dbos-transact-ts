@@ -1,13 +1,9 @@
 import { DBOS, FunctionName } from '@dbos-inc/dbos-sdk';
 import {
   type DataSourceTransactionHandler,
-  isPGRetriableTransactionError,
-  DBOSError,
   DBOSStepAlreadyRecordedError,
-  DBOSWorkflowConflictError,
   assertStillOwnsWorkflow,
   checkpointWorkflowID,
-  replayRecordedStep,
   registerTransaction,
   runTransaction,
   DBOSDataSource,
@@ -17,6 +13,7 @@ import {
   initializeDataSourceSchemaPG,
   migrateDataSourcePG,
   verifyDataSourcePG,
+  runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'async_hooks';
 import { SuperJSON } from 'superjson';
@@ -30,6 +27,17 @@ function unwrapPrismaError(error: unknown): unknown {
   }
   const meta = prismaError?.meta;
   return meta && typeof meta === 'object' && 'code' in meta ? meta : error;
+}
+
+// Unreachable server, connect timeout, closed connection, and pool timeout.
+const PRISMA_CONNECTION_ERRORS = new Set(['P1001', 'P1002', 'P1017', 'P2024']);
+
+function isPrismaConnectionError(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+  if (typeof code !== 'string') return false;
+  if (PRISMA_CONNECTION_ERRORS.has(code)) return true;
+  // P2028 also reports an expired transaction, which a slow transaction would only repeat; only a start timeout is retried.
+  return code === 'P2028' && typeof message === 'string' && message.includes('Unable to start a transaction');
 }
 
 type PrismaLike = {
@@ -169,17 +177,6 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
     }
   }
 
-  // A duplicate execution won the race, so its recorded outcome is the durable one.
-  async #replayConflictingStep<Return>(workflowID: string, stepID: number): Promise<Return> {
-    const recorded = await this.#checkExecution(this.#prismaDB, workflowID, stepID);
-    if (recorded === undefined) {
-      throw new DBOSError(
-        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
-      );
-    }
-    return replayRecordedStep<Return>(recorded);
-  }
-
   static async #recordOutput(
     client: PrismaLike,
     workflowID: string,
@@ -217,71 +214,40 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
     const readOnly = config?.readOnly ?? false;
     const saveResults = !readOnly && workflowID !== undefined;
 
-    // Retry loop if appropriate
-    let retryWaitMS = 1;
-    const backoffFactor = 1.5;
-    const maxRetryWaitMS = 2000; // Maximum wait 2 seconds.
+    return await runDataSourceTransaction<Return>({
+      workflowID,
+      stepID,
+      saveResults,
+      readOnly,
+      checkExecution: () => this.#checkExecution(this.#prismaDB, workflowID!, stepID!),
+      recordError: (error) => this.#recordError(workflowID!, stepID!, error),
+      attempt: async (body) =>
+        (await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
+          (client) =>
+            body(async () => {
+              // execute user's transaction function
+              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+                return await func.call(target, ...args);
+              });
 
-    while (true) {
-      // Check to see if this tx has already been executed
-      const previousResult = saveResults ? await this.#checkExecution(this.#prismaDB, workflowID, stepID!) : undefined;
-      if (previousResult) {
-        return replayRecordedStep<Return>(previousResult);
-      }
-
-      try {
-        const result = (await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
-          async (client) => {
-            // execute user's transaction function
-            const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-              return await func.call(target, ...args);
-            });
-
-            // save the output of read/write transactions
-            if (saveResults) {
-              await PrismaTransactionHandler.#recordOutput(
-                client,
-                workflowID,
-                stepID!,
-                SuperJSON.stringify(result),
-                this.schemaName,
-              );
-            }
-
-            return result;
-          },
-          { isolationLevel: config?.isolationLevel },
-        )) as Return;
-
-        return result;
-      } catch (error) {
-        if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
-          return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-        }
-        // The new owner wins; recording an error here would replay it as this step's outcome.
-        if (error instanceof DBOSWorkflowConflictError) throw error;
-        if (isPGRetriableTransactionError(unwrapPrismaError(error))) {
-          DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: retryWaitMS }, performance.now());
-          await new Promise((resolve) => setTimeout(resolve, retryWaitMS));
-          retryWaitMS = Math.min(retryWaitMS * backoffFactor, maxRetryWaitMS);
-          continue;
-        } else {
-          if (saveResults) {
-            const message = SuperJSON.stringify(error);
-            try {
-              await this.#recordError(workflowID, stepID!, message);
-            } catch (recordError) {
-              if (recordError instanceof DBOSStepAlreadyRecordedError) {
-                return await this.#replayConflictingStep<Return>(workflowID, stepID!);
+              // save the output of read/write transactions
+              if (saveResults) {
+                await PrismaTransactionHandler.#recordOutput(
+                  client,
+                  workflowID,
+                  stepID!,
+                  SuperJSON.stringify(result),
+                  this.schemaName,
+                );
               }
-              throw recordError;
-            }
-          }
 
-          throw error;
-        }
-      }
-    }
+              return result;
+            }),
+          { isolationLevel: config?.isolationLevel },
+        )) as Return,
+      isDriverRetriable: isPrismaConnectionError,
+      unwrapDriverError: unwrapPrismaError,
+    });
   }
 }
 

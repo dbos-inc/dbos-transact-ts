@@ -9,18 +9,22 @@ const dataSource = new DrizzleDataSource('pool-error-test', config);
 
 let admin: Client;
 
+let terminateAttempts = 0;
+
 // Loses the connection the way a Postgres restart or failover would: the backend serving this
-// transaction goes away while the transaction still holds the client.
+// transaction goes away while the transaction still holds the client. Only the first attempt does.
 async function terminateOwnBackend() {
+  if (++terminateAttempts > 1) return terminateAttempts;
   const { rows } = await dataSource.client.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
   await admin.query('SELECT pg_terminate_backend($1)', [rows[0].pid]);
   await dataSource.client.execute(sql`SELECT 1`);
+  return terminateAttempts;
 }
 
 const regTerminateOwnBackend = dataSource.registerTransaction(terminateOwnBackend);
 
 async function terminatedWorkflow() {
-  await regTerminateOwnBackend();
+  return await regTerminateOwnBackend();
 }
 
 const regTerminatedWorkflow = DBOS.registerWorkflow(terminatedWorkflow);
@@ -73,7 +77,8 @@ describe('DrizzleDataSource internal pool', () => {
     DBOS.setConfig({ name: 'drizzle-pool-error-test' });
     await DBOS.launch();
     try {
-      await expect(regTerminatedWorkflow()).rejects.toThrow();
+      // The lost connection is retried, not recorded as the transaction's outcome.
+      await expect(regTerminatedWorkflow()).resolves.toBe(2);
 
       // The pool replaces the dead connection.
       await expect(regSelectOneWorkflow()).resolves.toBe(1);

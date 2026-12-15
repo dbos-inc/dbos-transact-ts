@@ -2,13 +2,9 @@ import { PoolConfig } from 'pg';
 import { DBOS, FunctionName } from '@dbos-inc/dbos-sdk';
 import {
   type DataSourceTransactionHandler,
-  isPGRetriableTransactionError,
-  DBOSError,
   DBOSStepAlreadyRecordedError,
-  DBOSWorkflowConflictError,
   assertStillOwnsWorkflow,
   checkpointWorkflowID,
-  replayRecordedStep,
   registerTransaction,
   runTransaction,
   DBOSDataSource,
@@ -19,8 +15,9 @@ import {
   initializeDataSourceSchemaPG,
   migrateDataSourcePG,
   verifyDataSourcePG,
+  runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
-import { DataSource, type DataSourceOptions, EntityManager } from 'typeorm';
+import { DataSource, type DataSourceOptions, EntityManager, QueryFailedError } from 'typeorm';
 import { AsyncLocalStorage } from 'async_hooks';
 import { SuperJSON } from 'superjson';
 
@@ -191,17 +188,6 @@ class TypeOrmTransactionHandler implements DataSourceTransactionHandler {
     }
   }
 
-  // A duplicate execution won the race, so its recorded outcome is the durable one.
-  async #replayConflictingStep<Return>(workflowID: string, stepID: number): Promise<Return> {
-    const recorded = await this.#checkExecution(workflowID, stepID);
-    if (recorded === undefined) {
-      throw new DBOSError(
-        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
-      );
-    }
-    return replayRecordedStep<Return>(recorded);
-  }
-
   /* Required by base class */
   async invokeTransactionFunction<This, Args extends unknown[], Return>(
     config: PGTransactionConfig | undefined,
@@ -219,72 +205,40 @@ class TypeOrmTransactionHandler implements DataSourceTransactionHandler {
     const readOnly = config?.readOnly ? true : false;
     const saveResults = !readOnly && workflowID !== undefined;
 
-    // Retry loop if appropriate
-    let retryWaitMS = 1;
-    const backoffFactor = 1.5;
-    const maxRetryWaitMS = 2000; // Maximum wait 2 seconds.
-
-    while (true) {
-      // Check to see if this tx has already been executed
-      const previousResult = saveResults ? await this.#checkExecution(workflowID, stepID!) : undefined;
-      if (previousResult) {
-        return replayRecordedStep<Return>(previousResult);
-      }
-
-      try {
-        const result = await this.dataSource.transaction(isolationLevel, async (entityManager: EntityManager) => {
+    return await runDataSourceTransaction<Return>({
+      workflowID,
+      stepID,
+      saveResults,
+      readOnly,
+      checkExecution: () => this.#checkExecution(workflowID!, stepID!),
+      recordError: (error) => this.#recordError(workflowID!, stepID!, error),
+      attempt: (body) =>
+        this.dataSource.transaction(isolationLevel, async (entityManager: EntityManager) => {
           if (readOnly) {
             await entityManager.query('SET TRANSACTION READ ONLY');
           }
 
-          const result = await asyncLocalCtx.run({ entityManager, owner: this }, async () => {
-            return await func.call(target, ...args);
-          });
+          return await body(async () => {
+            const result = await asyncLocalCtx.run({ entityManager, owner: this }, async () => {
+              return await func.call(target, ...args);
+            });
 
-          // save the output of read/write transactions
-          if (saveResults) {
-            await TypeOrmTransactionHandler.#recordOutput(
-              entityManager,
-              workflowID,
-              stepID!,
-              SuperJSON.stringify(result),
-              this.schemaName,
-            );
-          }
-
-          return result;
-        });
-
-        return result;
-      } catch (error) {
-        if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
-          return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-        }
-        // The new owner wins; recording an error here would replay it as this step's outcome.
-        if (error instanceof DBOSWorkflowConflictError) throw error;
-        if (isPGRetriableTransactionError(error)) {
-          DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: retryWaitMS }, performance.now());
-          // Retry serialization failures.
-          await new Promise((resolve) => setTimeout(resolve, retryWaitMS));
-          retryWaitMS = Math.min(retryWaitMS * backoffFactor, maxRetryWaitMS);
-          continue;
-        } else {
-          if (saveResults) {
-            const message = SuperJSON.stringify(error);
-            try {
-              await this.#recordError(workflowID, stepID!, message);
-            } catch (recordError) {
-              if (recordError instanceof DBOSStepAlreadyRecordedError) {
-                return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-              }
-              throw recordError;
+            // save the output of read/write transactions
+            if (saveResults) {
+              await TypeOrmTransactionHandler.#recordOutput(
+                entityManager,
+                workflowID,
+                stepID!,
+                SuperJSON.stringify(result),
+                this.schemaName,
+              );
             }
-          }
 
-          throw error;
-        }
-      }
-    }
+            return result;
+          });
+        }),
+      isDriverQueryError: (error) => error instanceof QueryFailedError,
+    });
   }
 }
 

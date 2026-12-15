@@ -934,15 +934,22 @@ function nodeErrnoLooksRetryable(e: AnyErr): boolean {
   return !!code && RETRY_NODE_ERRNOS.has(code);
 }
 
+function messageLooksLikeLostPgConnection(msg: string): boolean {
+  const m = msg.toLowerCase();
+  return (
+    m.includes('server closed the connection') ||
+    m.includes('connection terminated unexpectedly') ||
+    m.includes('client has encountered a connection error')
+  );
+}
+
 function messageLooksRetryable(msg: string): boolean {
   const m = msg.toLowerCase();
   return (
     msg.includes('ECONNREFUSED') ||
     msg.includes('ECONNRESET') ||
     m.includes('connection timeout') ||
-    m.includes('server closed the connection') ||
-    m.includes('connection terminated unexpectedly') ||
-    m.includes('client has encountered a connection error') ||
+    messageLooksLikeLostPgConnection(msg) ||
     m.includes('timeout exceeded when trying to connect') ||
     m.includes('could not connect to server')
   );
@@ -973,19 +980,32 @@ export function* unwrapErrors(e: unknown): Generator<unknown, void, void> {
 
 // "What could possibly go wrong?"
 export function retriablePostgresException(err: unknown): boolean {
+  return retriableSQLState(err) || retriableNetworkError(err);
+}
+
+/** Whether a Postgres error anywhere in the chain carries a SQLSTATE that marks a transient failure. */
+export function retriableSQLState(err: unknown): boolean {
   // Dig into AggregateErrors of various types
   for (const e of unwrapErrors(err)) {
     const anyErr = e as AnyErr;
+    if (isPgDatabaseError(anyErr) && sqlStateLooksRetryable(anyErr.code)) return true;
+  }
+  return false;
+}
 
-    // For Postgres errors, check the code
-    if (isPgDatabaseError(anyErr) && sqlStateLooksRetryable(anyErr.code)) {
-      return true;
-    }
+/** Whether the chain holds a node-postgres error reporting that its own connection was lost. */
+export function pgConnectionLost(err: unknown): boolean {
+  for (const e of unwrapErrors(err)) {
+    if (e instanceof Error && e.message && messageLooksLikeLostPgConnection(e.message)) return true;
+  }
+  return false;
+}
 
+/** Whether the chain holds a network-level failure: a transient errno, or a message that looks like one. */
+function retriableNetworkError(err: unknown): boolean {
+  for (const e of unwrapErrors(err)) {
     // Look for node-like retriable errors
-    if (nodeErrnoLooksRetryable(anyErr)) {
-      return true;
-    }
+    if (nodeErrnoLooksRetryable(e as AnyErr)) return true;
 
     // Also, check for network issues in the string
     if (e instanceof Error) {
