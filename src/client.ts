@@ -719,7 +719,7 @@ export class DBOSClient {
     const updateExisting = onConflict === 'always_update';
     const record = { ...WorkflowQueue.recordFromParams(name, params), applicationName };
     // The step records the queue's configuration; a replay rebuilds the queue from it.
-    const persisted = await retriedClientStep(this.systemDatabase, 'DBOSClient.registerQueue', async () => {
+    const persisted = await clientStep('DBOSClient.registerQueue', async () => {
       const inserted = await this.systemDatabase.upsertQueue(record, updateExisting);
       const persisted = await this.systemDatabase.getQueue(name);
       if (persisted === null) {
@@ -742,7 +742,7 @@ export class DBOSClient {
 
   /** Delete a database-backed queue. Pending workflows on it are unrecoverable. */
   async deleteQueue(name: string): Promise<void> {
-    await retriedClientStep(this.systemDatabase, 'DBOSClient.deleteQueue', () => this.systemDatabase.deleteQueue(name));
+    await clientStep('DBOSClient.deleteQueue', () => this.systemDatabase.deleteQueue(name));
   }
 
   /**
@@ -1065,7 +1065,9 @@ export class DBOSClient {
     }
     return bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
-      () => this.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren),
+      async () => {
+        await this.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren);
+      },
     );
   }
 

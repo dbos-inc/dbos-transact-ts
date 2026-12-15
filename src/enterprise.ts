@@ -5,7 +5,7 @@
 // project. Its license (https://www.dbos.dev/conductor-license) forbids modifying it, and makes disabling
 // or circumventing the entitlement checks here a material breach.
 
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { DBOSExecutor } from './dbos-executor';
 import { DBOSInitializationError } from './error';
 import type { ExternalObjectRef, ExternalStore } from './external_storage';
@@ -253,13 +253,13 @@ export interface Archiver {
 
 export type ArchiverFactory = new (executor: DBOSExecutor, archive: WorkflowArchive) => Archiver;
 
-/** Copies one archived snapshot back into the system database, completed as of now. */
-export type ArchivedWorkflowImporter = (
+/** Reads one archived snapshot, returning its copy into the system database, completed as of then, on the given client's transaction or its own. */
+export type ArchivedWorkflowReader = (
   sysdb: SystemDatabase,
   archive: WorkflowArchive,
   workflowID: string,
   completedAt: number,
-) => Promise<void>;
+) => Promise<(client: PoolClient | undefined) => Promise<void>>;
 
 /** What the @dbos-inc/dbos-enterprise module must export. */
 export interface Enterprise {
@@ -270,7 +270,7 @@ export interface Enterprise {
   Suspend: SuspendFactory;
   ExternalStorage: ExternalStorageFactory;
   Archiver: ArchiverFactory;
-  importArchivedWorkflow: ArchivedWorkflowImporter;
+  readArchivedWorkflow: ArchivedWorkflowReader;
 }
 
 export const CONDUCTOR = 'Connecting to DBOS Conductor';
@@ -540,7 +540,7 @@ export function load(feature: string = CONDUCTOR): Enterprise {
     'Suspend',
     'ExternalStorage',
     'Archiver',
-    'importArchivedWorkflow',
+    'readArchivedWorkflow',
   ] as const) {
     if (typeof loaded?.[name] !== 'function') {
       throw unavailable(feature, `it does not export ${name}`);

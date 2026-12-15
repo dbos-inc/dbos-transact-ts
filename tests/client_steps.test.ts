@@ -510,7 +510,7 @@ describe('client-steps', () => {
       Suspend: class {},
       ExternalStorage: class {},
       Archiver: class {},
-      importArchivedWorkflow: () => Promise.resolve(),
+      readArchivedWorkflow: () => Promise.resolve(() => Promise.resolve()),
     }));
     const viaConductor = await DBOSClient.create({ conductorKey: 'k', applicationName: 'a' });
     loader.restore();
@@ -733,14 +733,18 @@ describe('client-steps', () => {
     expect(await replay(handle.workflowID)).toBeNull();
   });
 
-  // Each call, and the system database method that drops its connection once.
-  const retried: Record<string, { sysdbMethod: string; call: (t: Targets) => Promise<unknown>; sharded?: false }> = {
+  // Each call, and the system database method that drops its connection once; `onPool`, a method of its pool.
+  const retried: Record<
+    string,
+    { sysdbMethod: string; call: (t: Targets) => Promise<unknown>; sharded?: false; onPool?: true }
+  > = {
     updateSchedule: {
       sysdbMethod: 'updateSchedule',
       call: (t) => client.updateSchedule(t.schedule, { context: 'updated' }),
     },
-    registerQueue: { sysdbMethod: 'upsertQueue', call: (t) => client.registerQueue(`${t.queue}-registered`) },
-    deleteQueue: { sysdbMethod: 'deleteQueue', call: (t) => client.deleteQueue(t.queue) },
+    // A queue write retries its own transaction, so the connection drops inside it.
+    registerQueue: { sysdbMethod: 'connect', call: (t) => client.registerQueue(`${t.queue}-registered`) },
+    deleteQueue: { sysdbMethod: 'query', call: (t) => client.deleteQueue(t.queue), onPool: true },
     listQueues: { sysdbMethod: 'listQueues', call: () => client.listQueues() },
     listApplicationVersions: { sysdbMethod: 'listApplicationVersions', call: () => client.listApplicationVersions() },
     renameApplication: {
@@ -760,7 +764,10 @@ describe('client-steps', () => {
       // Created before the connection drops: newTargets registers a queue itself.
       const bodyTargets = await newTargets();
       const stepTargets = await newTargets();
-      const sysdb = clientSysdb() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      const sysdb = (r.onPool ? clientSysdb().pool : clientSysdb()) as unknown as Record<
+        string,
+        (...args: unknown[]) => Promise<unknown>
+      >;
       const real = sysdb[r.sysdbMethod].bind(sysdb);
       let failures = 0;
       jest.spyOn(sysdb, r.sysdbMethod).mockImplementation(async (...args: unknown[]) => {

@@ -101,6 +101,7 @@ import { DynamicSchedulerLoop } from './scheduler/scheduler';
 import * as crypto from 'crypto';
 import {
   deleteCompletedDataSourceCheckpoints,
+  dropRewoundDataSourceCheckpoints,
   forkWorkflow,
   listQueuedWorkflows,
   listWorkflows,
@@ -113,7 +114,7 @@ import {
 } from './workflow_management';
 import { maskDatabaseUrl } from './database_utils';
 import type { DataSourceTransactionHandler } from './datasource';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 interface DBOSNull {}
@@ -1637,8 +1638,9 @@ export class DBOSExecutor {
       queuePartitionKey?: string;
       replacementChildren?: Record<string, string>;
     } = {},
+    client?: PoolClient,
   ): Promise<string> {
-    return forkWorkflow(this.systemDatabase, workflowID, startStep, options);
+    return forkWorkflow(this.systemDatabase, workflowID, startStep, options, client);
   }
 
   /** Clear the checkpoints of the data sources this execution called, committing only while it still owns the workflow. */
@@ -1666,6 +1668,16 @@ export class DBOSExecutor {
     } = {},
   ): Promise<void> {
     return rewindWorkflow(this.systemDatabase, [...transactionalDataSources.values()], workflowID, startStep, options);
+  }
+
+  /** A rewind's work outside the system database, on every data source registered in this process. */
+  dropRewoundDataSourceCheckpoints(workflowID: string, startStep: number): Promise<void> {
+    return dropRewoundDataSourceCheckpoints(
+      this.systemDatabase,
+      [...transactionalDataSources.values()],
+      workflowID,
+      startStep,
+    );
   }
 
   /** Rewind each workflow from its own start step, all or nothing. */

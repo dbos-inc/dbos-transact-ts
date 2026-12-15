@@ -2,6 +2,7 @@ import type { ShardKeyColumns, SystemDatabase, WorkflowStatusInternal } from './
 import { rewindableStatus, rewindTargets } from './system_database';
 import type { StepInfo, WorkflowStatus, GetWorkflowsInput, ListWorkflowStepsOptions } from './workflow';
 import type { DataSourceTransactionHandler } from './datasource';
+import type { PoolClient } from 'pg';
 import { DBOSError, DBOSWorkflowConflictError } from './error';
 import { DBOSSerializer, safeParse, safeParseError, safeParsePositionalArgs } from './serialization';
 import { randomUUID } from 'node:crypto';
@@ -66,9 +67,10 @@ export async function forkWorkflow(
     queuePartitionKey?: string;
     replacementChildren?: Record<string, string>;
   } = {},
+  client?: PoolClient,
 ): Promise<string> {
   const newWorkflowID = options.newWorkflowID ?? randomUUID();
-  await sysdb.forkWorkflow(workflowID, startStep, { ...options, newWorkflowID });
+  await sysdb.forkWorkflow(workflowID, startStep, { ...options, newWorkflowID }, client);
   return newWorkflowID;
 }
 
@@ -102,6 +104,17 @@ export async function rewindWorkflow(
     queuePartitionKey?: string;
   } = {},
 ): Promise<void> {
+  await dropRewoundDataSourceCheckpoints(sysdb, dataSources, workflowID, startStep);
+  await sysdb.rewindWorkflow(workflowID, startStep, options);
+}
+
+/** A rewind's work outside the system database: drop the data sources' checkpoints from `startStep` on. */
+export async function dropRewoundDataSourceCheckpoints(
+  sysdb: SystemDatabase,
+  dataSources: readonly DataSourceTransactionHandler[],
+  workflowID: string,
+  startStep: number,
+): Promise<void> {
   if (startStep < 0) {
     throw new DBOSError(`startStep must be >= 0, got ${startStep}`);
   }
@@ -113,9 +126,9 @@ export async function rewindWorkflow(
     await checkRewindable(sysdb, workflowID);
   }
   for (const ds of withCheckpoints) {
-    await ds.deleteCheckpoints!(workflowID, startStep);
+    // Each delete is one transaction, retried on a transient database failure.
+    await sysdb.withDbRetry(() => ds.deleteCheckpoints!(workflowID, startStep));
   }
-  await sysdb.rewindWorkflow(workflowID, startStep, options);
 }
 
 /**

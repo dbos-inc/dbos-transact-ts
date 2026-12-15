@@ -150,7 +150,7 @@ import { enqueueWorkflowWithOptions } from './enqueue_workflow';
 import type { EnqueueWorkflowOptions } from './enqueue_options';
 import assert from 'node:assert';
 import { bindShardKeys } from './shard_keys';
-import { importArchivedWorkflow } from './workflow_archive';
+import { readArchivedWorkflow } from './workflow_archive';
 
 type AnyConstructor = new (...args: unknown[]) => object;
 
@@ -646,9 +646,12 @@ export async function runTransactionalInternalStep<T>(
   funcName: string,
   // The serializer to checkpoint the result with, read once the callback has run; undefined means the app's.
   recordWith?: () => DBOSSerializer | undefined,
+  // Work outside the system database, run before the callback and, in a workflow, not on a replay.
+  before?: () => Promise<void>,
 ): Promise<T> {
   if (DBOS.isWithinWorkflow()) {
     if (DBOS.isInStep()) {
+      await before?.();
       return callback(undefined);
     } else if (DBOS.isInWorkflow()) {
       const executor = DBOSExecutor.globalInstance!;
@@ -667,6 +670,7 @@ export async function runTransactionalInternalStep<T>(
           return await (recordedWith ?? executor.serializer).stringify(freshResult !== undefined ? freshResult : null);
         },
         () => recordedWith?.name(),
+        before,
       );
 
       if (stored !== undefined) {
@@ -680,7 +684,30 @@ export async function runTransactionalInternalStep<T>(
       throw new DBOSInvalidWorkflowTransitionError(`Invalid call to \`${funcName}\` inside a \`transaction\``);
     }
   }
+  await before?.();
   return callback(undefined);
+}
+
+/** Run a management write as a step, whose record commits in its transaction when called from a workflow body. */
+function runManagementStep<T>(
+  callback: (client: PoolClient | undefined) => Promise<T>,
+  funcName: string,
+  before?: () => Promise<void>,
+): Promise<T> {
+  const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+  if (DBOS.isInWorkflow() && sysdb.sharded) {
+    // One transaction cannot span shard keys, so the step is recorded in its own; each call in it retries its own transaction.
+    return runInternalStep(async () => {
+      await before?.();
+      return await callback(undefined);
+    }, funcName);
+  }
+  return runTransactionalInternalStep(callback, funcName, undefined, before);
+}
+
+/** The workflow a management call is made from, in its body or one of its steps; undefined outside any. */
+function callingWorkflowID(): string | undefined {
+  return DBOS.isWithinWorkflow() ? DBOS.workflowID : undefined;
 }
 
 /**
@@ -1485,10 +1512,11 @@ export class DBOS {
     if (priority < DBOS_QUEUE_MIN_PRIORITY || priority > DBOS_QUEUE_MAX_PRIORITY) {
       throw new DBOSInvalidQueuePriorityError(priority, DBOS_QUEUE_MIN_PRIORITY, DBOS_QUEUE_MAX_PRIORITY);
     }
-    return bindShardKeys([[workflowID, options?.shardKey]], () =>
-      runInternalStep(async () => {
-        return DBOSExecutor.globalInstance!.systemDatabase.setWorkflowPriority(workflowID, priority);
-      }, 'DBOS.setWorkflowPriority'),
+    await bindShardKeys([[workflowID, options?.shardKey]], () =>
+      runManagementStep(
+        (client) => DBOSExecutor.globalInstance!.systemDatabase.setWorkflowPriority(workflowID, priority, client),
+        'DBOS.setWorkflowPriority',
+      ),
     );
   }
 
@@ -1503,10 +1531,11 @@ export class DBOS {
     ensureDBOSIsLaunched('setWorkflowDelay');
     const delayUntilEpochMS = resolveDelayEpochMS(options);
     const shardKey = typeof options === 'object' ? options.shardKey : undefined;
-    return bindShardKeys([[workflowID, shardKey]], () =>
-      runInternalStep(async () => {
-        return DBOSExecutor.globalInstance!.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS);
-      }, 'DBOS.setWorkflowDelay'),
+    await bindShardKeys([[workflowID, shardKey]], () =>
+      runManagementStep(
+        (client) => DBOSExecutor.globalInstance!.systemDatabase.setWorkflowDelay(workflowID, delayUntilEpochMS, client),
+        'DBOS.setWorkflowDelay',
+      ),
     );
   }
 
@@ -1528,10 +1557,18 @@ export class DBOS {
     ensureDBOSIsLaunched('updateWorkflowAttributes');
     const merge = options?.merge ?? false;
     validateWorkflowAttributesUpdate(attributes, merge);
-    return bindShardKeys([[workflowID, options?.shardKey]], () =>
-      runInternalStep(async () => {
-        return DBOSExecutor.globalInstance!.systemDatabase.updateWorkflowAttributes(workflowID, attributes, merge);
-      }, 'DBOS.updateWorkflowAttributes'),
+    await bindShardKeys([[workflowID, options?.shardKey]], () =>
+      runManagementStep(
+        (client) =>
+          DBOSExecutor.globalInstance!.systemDatabase.updateWorkflowAttributes(
+            workflowID,
+            attributes,
+            merge,
+            [],
+            client,
+          ),
+        'DBOS.updateWorkflowAttributes',
+      ),
     );
   }
 
@@ -1571,12 +1608,20 @@ export class DBOS {
    */
   static async cancelWorkflows(workflowIDs: string[], options?: CancelWorkflowsOptions): Promise<void> {
     ensureDBOSIsLaunched('cancelWorkflows');
-    return bindShardKeys(
+    const caller = callingWorkflowID();
+    await bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       () =>
-        runInternalStep(async () => {
-          return DBOSExecutor.globalInstance!.systemDatabase.cancelWorkflows(workflowIDs, options?.cancelChildren);
-        }, 'DBOS.cancelWorkflow'),
+        runManagementStep(
+          (client) =>
+            DBOSExecutor.globalInstance!.systemDatabase.cancelWorkflows(
+              workflowIDs,
+              options?.cancelChildren,
+              caller,
+              client,
+            ),
+          'DBOS.cancelWorkflow',
+        ),
     );
   }
 
@@ -1607,16 +1652,21 @@ export class DBOS {
     options?: { queueName?: string; queuePartitionKey?: string; shardKey?: string },
   ): Promise<WorkflowHandle<Awaited<T>>[]> {
     ensureDBOSIsLaunched('resumeWorkflows');
+    const caller = callingWorkflowID();
     return await bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       async () => {
-        await runInternalStep(async () => {
-          return DBOSExecutor.globalInstance!.systemDatabase.resumeWorkflows(
-            workflowIDs,
-            options?.queueName,
-            options?.queuePartitionKey,
-          );
-        }, 'DBOS.resumeWorkflow');
+        await runManagementStep(
+          (client) =>
+            DBOSExecutor.globalInstance!.systemDatabase.resumeWorkflows(
+              workflowIDs,
+              options?.queueName,
+              options?.queuePartitionKey,
+              caller,
+              client,
+            ),
+          'DBOS.resumeWorkflow',
+        );
         return workflowIDs.map((wfid) => new RetrievedHandle<Awaited<T>>(wfid, options?.shardKey));
       },
     );
@@ -1669,13 +1719,21 @@ export class DBOS {
     options?: ShardKeyOptions,
   ): Promise<void> {
     ensureDBOSIsLaunched('deleteWorkflows');
-    return bindShardKeys(
+    const caller = callingWorkflowID();
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    // Workflows deleted on the step's client, forgotten in this process once that transaction has committed.
+    let committed: string[] = [];
+    await bindShardKeys(
       workflowIDs.map((wid) => [wid, options?.shardKey] as const),
       () =>
-        runInternalStep(async () => {
-          return DBOSExecutor.globalInstance!.systemDatabase.deleteWorkflows(workflowIDs, deleteChildren);
+        runManagementStep(async (client) => {
+          const deleted = await sysdb.deleteWorkflows(workflowIDs, deleteChildren, caller, client);
+          if (client !== undefined) {
+            committed = deleted;
+          }
         }, 'DBOS.deleteWorkflow'),
     );
+    sysdb.forgetRunningWorkflows(committed);
   }
 
   /**
@@ -1703,9 +1761,10 @@ export class DBOS {
     // Consume an ID assigned by withNextWorkflowID before the step boundary, so that a replayed step also consume it.
     const newWorkflowID = getNextWFID(options?.newWorkflowID);
     return await bindShardKeys([[workflowID, options?.shardKey]], async () => {
-      const forkedID = await runInternalStep(async () => {
-        return await DBOS.#executor.forkWorkflow(workflowID, startStep, { ...options, newWorkflowID });
-      }, 'DBOS.forkWorkflow');
+      const forkedID = await runManagementStep(
+        (client) => DBOS.#executor.forkWorkflow(workflowID, startStep, { ...options, newWorkflowID }, client),
+        'DBOS.forkWorkflow',
+      );
       // A fork lives under its original's shard key, however the caller supplied it.
       const forkKey = DBOS.#executor.systemDatabase.keyHint(workflowID);
       return new RetrievedHandle<Awaited<T>>(forkedID, forkKey);
@@ -1726,11 +1785,17 @@ export class DBOS {
     completedAt: number,
   ): Promise<WorkflowHandle<Awaited<T>>> {
     ensureDBOSIsLaunched('importArchivedWorkflow');
-    await runInternalStep(async () => {
-      const executor = DBOS.#executor;
-      executor.logger.info(`Importing archived workflow: ${workflowID}`);
-      await importArchivedWorkflow(executor.systemDatabase, executor.workflowArchive, workflowID, completedAt);
-    }, 'DBOS.importArchivedWorkflow');
+    // The snapshot is read before the import's transaction opens.
+    let insert: ((client: PoolClient | undefined) => Promise<void>) | undefined;
+    await runManagementStep(
+      (client) => insert!(client),
+      'DBOS.importArchivedWorkflow',
+      async () => {
+        const executor = DBOS.#executor;
+        executor.logger.info(`Importing archived workflow: ${workflowID}`);
+        insert = await readArchivedWorkflow(executor.systemDatabase, executor.workflowArchive, workflowID, completedAt);
+      },
+    );
     return new RetrievedHandle<Awaited<T>>(workflowID);
   }
 
@@ -1766,9 +1831,12 @@ export class DBOS {
     ensureDBOSIsLaunched('rewindWorkflow');
     const startStep = options?.startStep ?? 0;
     return await bindShardKeys([[workflowID, options?.shardKey]], async () => {
-      await runInternalStep(async () => {
-        return await DBOS.#executor.rewindWorkflow(workflowID, startStep, options ?? {});
-      }, 'DBOS.rewindWorkflow');
+      // Data source checkpoints live outside the system database, so they are dropped before its transaction opens.
+      await runManagementStep(
+        (client) => DBOS.#executor.systemDatabase.rewindWorkflow(workflowID, startStep, options ?? {}, client),
+        'DBOS.rewindWorkflow',
+        () => DBOS.#executor.dropRewoundDataSourceCheckpoints(workflowID, startStep),
+      );
       // The resolved key, so the handle also works outside this binding.
       return new RetrievedHandle<Awaited<T>>(workflowID, DBOS.#executor.systemDatabase.keyHint(workflowID));
     });
@@ -3450,7 +3518,7 @@ export class DBOS {
 
     // In a workflow this is a step: every database read and write runs inside it, and it
     // records the queue's plain record, which any serializer stores.
-    const persisted = await runRetriedInternalStep(async () => {
+    const persisted = await runManagementStep(async (client) => {
       const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
       let updateExisting: boolean;
       if (onConflict === 'always_update') {
@@ -3458,14 +3526,14 @@ export class DBOS {
       } else if (onConflict === 'never_update') {
         updateExisting = false;
       } else {
-        const latest = await sysdb.getLatestApplicationVersion();
+        const latest = await sysdb.getLatestApplicationVersion(undefined, client);
         updateExisting = latest.versionName === globalParams.appVersion;
       }
 
       const record = WorkflowQueue.recordFromParams(name, params);
-      const inserted = await sysdb.upsertQueue(record, updateExisting);
+      const inserted = await sysdb.upsertQueue(record, updateExisting, client);
 
-      const stored = await sysdb.getQueue(name);
+      const stored = await sysdb.getQueue(name, client);
       if (stored === null) {
         throw new Error(`Queue '${name}' missing from database after upsert`);
       }
@@ -3529,8 +3597,8 @@ export class DBOS {
   /** Delete a database-backed queue. Pending workflows on it are unrecoverable. */
   static async deleteQueue(name: string): Promise<void> {
     ensureDBOSIsLaunched('deleteQueue');
-    await runRetriedInternalStep(
-      () => DBOSExecutor.globalInstance!.systemDatabase.deleteQueue(name),
+    await runManagementStep(
+      (client) => DBOSExecutor.globalInstance!.systemDatabase.deleteQueue(name, client),
       'DBOS.deleteQueue',
     );
   }
