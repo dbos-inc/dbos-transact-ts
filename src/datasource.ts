@@ -518,19 +518,15 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       return replayRecordedStep<Return>(recorded);
     }
 
-    const progress: { phase: TransactionPhase; body?: Promise<unknown> } = { phase: 'start' };
+    const progress: { phase: TransactionPhase } = { phase: 'start' };
     try {
       return await options.attempt(async (fn) => {
         progress.phase = 'body';
-        const body = fn();
-        progress.body = body;
-        const result = await body;
+        const result = await fn();
         progress.phase = 'commit';
         return result;
       });
     } catch (error) {
-      // A driver may abandon a transaction whose user function still runs; never overlap it with a retry.
-      await progress.body?.catch(() => {});
       if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
         return await replayConflictingStep();
       }

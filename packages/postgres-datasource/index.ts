@@ -55,51 +55,6 @@ function isPostgresJsQueryError(error: unknown): boolean {
   return !!error && typeof error === 'object' && 'query' in error;
 }
 
-// The transaction client's methods that run queries; its other members, such as `typed`, only build values.
-const QUERY_METHODS = new Set<PropertyKey>(['unsafe', 'file', 'notify', 'savepoint']);
-
-// `sql.begin` gives up on a lost connection without waiting for its callback, whose later queries would reach the
-// reused connection; once the transaction has ended, its client refuses them instead.
-function fenceTransactionClient(client: postgres.TransactionSql, isOpen: () => boolean): postgres.TransactionSql {
-  const ended = () => new Error('This transaction has already ended; its connection was lost');
-  const check = () => {
-    if (!isOpen()) throw ended();
-  };
-  // postgres.js sends a query only once it is awaited, so a query made earlier is checked again then.
-  const fenceQuery = (result: unknown) => {
-    const query = result as { handler?: unknown; reject?: unknown } | null;
-    if (query && typeof query.handler === 'function' && typeof query.reject === 'function') {
-      const send = query.handler as ((q: unknown) => unknown) & { debug?: unknown };
-      const reject = query.reject as (error: Error) => void;
-      const fenced = (q: unknown) => (isOpen() ? send(q) : reject(ended()));
-      query.handler = Object.assign(fenced, { debug: send.debug });
-    }
-    return result;
-  };
-  // A savepoint hands its callback a client of its own, which needs the same fence.
-  const fenceCallbacks = (args: unknown[]) =>
-    args.map((arg) =>
-      typeof arg === 'function'
-        ? (sql: postgres.TransactionSql) =>
-            (arg as (sql: postgres.TransactionSql) => unknown)(fenceTransactionClient(sql, isOpen))
-        : arg,
-    );
-  return new Proxy(client, {
-    apply(target, thisArg, args: unknown[]) {
-      check();
-      return fenceQuery(Reflect.apply(target, thisArg, args));
-    },
-    get(target, prop, receiver) {
-      const value = Reflect.get(target, prop, receiver) as unknown;
-      if (typeof value !== 'function' || !QUERY_METHODS.has(prop)) return value;
-      return (...args: unknown[]) => {
-        check();
-        return fenceQuery(Reflect.apply(value, target, prop === 'savepoint' ? fenceCallbacks(args) : args));
-      };
-    },
-  });
-}
-
 function sqlExecutor(sql: Sql | postgres.TransactionSql): DataSourceSQLExecutor {
   return async (text) => await sql.unsafe(text);
 }
@@ -230,43 +185,28 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
       attempt: async (body) => {
-        let open = true;
-        try {
-          const result = await this.#db.begin<Return>(`${isolationLevel} ${accessMode}`, (rawClient) => {
-            const client = fenceTransactionClient(rawClient, () => open);
-            const work = body(async () => {
-              // execute user's transaction function
-              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-                return await func.call(target, ...args);
-              });
-
-              // save the output of read/write transactions
-              if (saveResults) {
-                await PostgresTransactionHandler.#recordOutput(
-                  client,
-                  workflowID,
-                  stepID!,
-                  SuperJSON.stringify(result),
-                  this.schemaName,
-                );
-              }
-
-              return result;
+        const result = await this.#db.begin<Return>(`${isolationLevel} ${accessMode}`, (client) =>
+          body(async () => {
+            // execute user's transaction function
+            const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+              return await func.call(target, ...args);
             });
-            // Once `begin` has given up, settling would make it send COMMIT or ROLLBACK to the lost connection, which
-            // postgres.js buffers and replays ahead of its next handshake; so an abandoned callback never settles.
-            return work.then(
-              (value) => (open ? value : new Promise<never>(() => {})),
-              (error: unknown) => {
-                if (open) throw error;
-                return new Promise<never>(() => {});
-              },
-            );
-          });
-          return result as Return;
-        } finally {
-          open = false;
-        }
+
+            // save the output of read/write transactions
+            if (saveResults) {
+              await PostgresTransactionHandler.#recordOutput(
+                client,
+                workflowID,
+                stepID!,
+                SuperJSON.stringify(result),
+                this.schemaName,
+              );
+            }
+
+            return result;
+          }),
+        );
+        return result as Return;
       },
       isDriverRetriable: isPostgresJsConnectionLost,
       isDriverQueryError: isPostgresJsQueryError,

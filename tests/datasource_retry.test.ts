@@ -234,28 +234,4 @@ describe('runDataSourceTransaction retries', () => {
     await expect(runDataSourceTransaction(ds.options({ saveResults: true }))).resolves.toBe('done');
     expect(ds.attempts).toBe(2);
   });
-
-  test('waits for a user function the driver abandoned before retrying', async () => {
-    const ds = new FakeDataSource([]);
-    let abandonedFinished = false;
-    let retryStartedAfterIt: boolean | undefined;
-    const options = ds.options({
-      saveResults: true,
-      attempt: async (body) => {
-        if (ds.attempts++ === 0) {
-          // The driver gives up on the transaction while the user function is still running.
-          void body(async () => {
-            await new Promise((resolve) => setTimeout(resolve, 50));
-            abandonedFinished = true;
-            return 'late';
-          }).catch(() => {});
-          throw new Error('Connection terminated unexpectedly');
-        }
-        retryStartedAfterIt = abandonedFinished;
-        return body(() => Promise.resolve('done'));
-      },
-    });
-    await expect(runDataSourceTransaction(options)).resolves.toBe('done');
-    expect(retryStartedAfterIt).toBe(true);
-  });
 });
