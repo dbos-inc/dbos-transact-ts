@@ -20,8 +20,7 @@ const slowPoolPrisma = new PrismaClient({
 });
 const slowPoolDataSource = new PrismaDataSource<PrismaClient>('slow-pool-timeout-test', slowPoolPrisma);
 
-// Long enough for a transaction waiting on the full pool to time out at least once: past the pool's one-second wait
-// and the interactive transaction's two-second start limit.
+// Past both the pool's one-second wait and the interactive transaction's two-second start limit.
 const holdMS = 2500;
 
 async function returnDone() {
@@ -51,7 +50,8 @@ async function withPoolHeld<T>(run: () => Promise<T>, ds: PrismaDataSource<Prism
     { name: 'holdConnection' },
   );
   try {
-    await held;
+    // A holder that fails before holding the connection reports its own error.
+    await Promise.race([held, holder]);
     const result = run();
     result.catch(() => {});
     await new Promise((resolve) => setTimeout(resolve, holdMS));
@@ -66,7 +66,7 @@ async function withPoolHeld<T>(run: () => Promise<T>, ds: PrismaDataSource<Prism
 }
 
 describe('PrismaDataSource pool timeout', () => {
-  let retryWarnings: jest.SpyInstance;
+  let retryWarnings: jest.SpyInstance | undefined;
 
   beforeAll(async () => {
     const admin = new Client({ user: config.user, database: 'postgres' });
@@ -87,7 +87,8 @@ describe('PrismaDataSource pool timeout', () => {
   });
 
   afterEach(async () => {
-    retryWarnings.mockRestore();
+    retryWarnings?.mockRestore();
+    retryWarnings = undefined;
     await DBOS.shutdown();
   });
 
@@ -97,7 +98,7 @@ describe('PrismaDataSource pool timeout', () => {
   });
 
   const retried = (detail = '') =>
-    retryWarnings.mock.calls.some(
+    !!retryWarnings?.mock.calls.some(
       (args: unknown[]) => String(args[0]).includes('transient database error') && String(args[0]).includes(detail),
     );
 

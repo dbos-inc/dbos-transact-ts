@@ -983,7 +983,6 @@ export function retriablePostgresException(err: unknown): boolean {
   return retriableSQLState(err) || retriableNetworkError(err);
 }
 
-/** Whether a Postgres error anywhere in the chain carries a SQLSTATE that marks a transient failure. */
 export function retriableSQLState(err: unknown): boolean {
   // Dig into AggregateErrors of various types
   for (const e of unwrapErrors(err)) {
@@ -993,7 +992,6 @@ export function retriableSQLState(err: unknown): boolean {
   return false;
 }
 
-/** Whether the chain holds a node-postgres error reporting that its own connection was lost. */
 export function pgConnectionLost(err: unknown): boolean {
   for (const e of unwrapErrors(err)) {
     if (e instanceof Error && e.message && messageLooksLikeLostPgConnection(e.message)) return true;
@@ -1001,7 +999,6 @@ export function pgConnectionLost(err: unknown): boolean {
   return false;
 }
 
-/** Whether the chain holds a network-level failure: a transient errno, or a message that looks like one. */
 function retriableNetworkError(err: unknown): boolean {
   for (const e of unwrapErrors(err)) {
     // Look for node-like retriable errors

@@ -378,10 +378,7 @@ export interface DataSourceTransactionOptions<Return> {
   readOnly: boolean;
   checkExecution: () => Promise<RecordedTransactionStep | undefined>;
   recordError: (serializedError: string) => Promise<void>;
-  /**
-   * Run one transaction. Inside it, pass the user function (and the output recording) through `body`,
-   * so that a failure can be placed before, during, or after the user function.
-   */
+  /** Run one transaction, passing the user function and its output recording through `body` inside it. */
   attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>) => Promise<Return>;
   /** The driver's own transient connection failures, checked against every error in the chain. */
   isDriverRetriable?: (error: unknown) => boolean;
@@ -393,7 +390,7 @@ export interface DataSourceTransactionOptions<Return> {
   mayAbandonFunction?: boolean;
 }
 
-/** Where a transaction attempt was when it failed: 'body' is the user function, 'commit' is after it returned. */
+/** Where an attempt failed: 'body' covers the user function and its output recording, 'commit' what follows. */
 type TransactionPhase = 'start' | 'body' | 'commit';
 
 type RetryKind = 'serialization' | 'connection';
@@ -401,13 +398,14 @@ type RetryKind = 'serialization' | 'connection';
 function transactionRetryKind<Return>(
   error: unknown,
   phase: TransactionPhase,
+  functionRunning: boolean,
   options: DataSourceTransactionOptions<Return>,
 ): RetryKind | undefined {
   const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
   if (errors.some(isPGRetriableTransactionError)) return 'serialization';
   // A commit cut off without a recorded outcome may have landed, so running the transaction again could apply it twice.
   if (phase === 'commit' && !options.saveResults && !options.readOnly) return undefined;
-  if (phase === 'body' && options.mayAbandonFunction) return undefined;
+  if (functionRunning && options.mayAbandonFunction) return undefined;
   if (
     errors.some(
       (e) =>
@@ -447,13 +445,7 @@ function isDriverRetriable<Return>(error: unknown, options: DataSourceTransactio
   return false;
 }
 
-/**
- * Run a data source transaction as a workflow step, or on its own outside a workflow.
- *
- * Replays an outcome recorded by an earlier execution, and records the user function's error as
- * the step's outcome. Serialization failures and transient connection or resource failures are
- * retried, never recorded: once recorded, an error would be replayed by every later execution.
- */
+/** Run a data source transaction, retrying transient failures instead of recording them as the step's outcome. */
 export async function runDataSourceTransaction<Return>(options: DataSourceTransactionOptions<Return>): Promise<Return> {
   const { workflowID, stepID, saveResults } = options;
 
@@ -521,11 +513,14 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       return replayRecordedStep<Return>(recorded);
     }
 
-    const progress: { phase: TransactionPhase } = { phase: 'start' };
+    const progress = { phase: 'start' as TransactionPhase, functionRunning: false };
     try {
       return await options.attempt(async (fn) => {
         progress.phase = 'body';
-        const result = await fn();
+        progress.functionRunning = true;
+        const result = await fn().finally(() => {
+          progress.functionRunning = false;
+        });
         progress.phase = 'commit';
         return result;
       });
@@ -536,7 +531,7 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       // The new owner wins; recording an error here would replay it as this step's outcome.
       if (error instanceof DBOSWorkflowConflictError) throw error;
 
-      const retryKind = transactionRetryKind(error, progress.phase, options);
+      const retryKind = transactionRetryKind(error, progress.phase, progress.functionRunning, options);
       if (retryKind !== undefined) {
         await waitToRetry(retryKind, error);
         continue;

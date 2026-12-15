@@ -40,7 +40,8 @@ async function withPoolHeld<T>(run: () => Promise<T>): Promise<T> {
     { name: 'holdConnection' },
   );
   try {
-    await held;
+    // A holder that fails before holding the connection reports its own error.
+    await Promise.race([held, holder]);
     const result = run();
     result.catch(() => {});
     await new Promise((resolve) => setTimeout(resolve, holdMS));
@@ -55,7 +56,7 @@ async function withPoolHeld<T>(run: () => Promise<T>): Promise<T> {
 }
 
 describe('KnexDataSource pool timeout', () => {
-  let retryWarnings: jest.SpyInstance;
+  let retryWarnings: jest.SpyInstance | undefined;
 
   beforeAll(async () => {
     const admin = new Client({ user: config.connection.user, database: 'postgres' });
@@ -76,12 +77,13 @@ describe('KnexDataSource pool timeout', () => {
   });
 
   afterEach(async () => {
-    retryWarnings.mockRestore();
+    retryWarnings?.mockRestore();
+    retryWarnings = undefined;
     await DBOS.shutdown();
   });
 
   const retried = () =>
-    retryWarnings.mock.calls.some((args: unknown[]) => String(args[0]).includes('transient database error'));
+    !!retryWarnings?.mock.calls.some((args: unknown[]) => String(args[0]).includes('transient database error'));
 
   test('retries a workflow transaction whose checkpoint lookup times out on a full pool', async () => {
     const handle = await withPoolHeld(() => DBOS.startWorkflow(regPoolTimeoutWorkflow)());

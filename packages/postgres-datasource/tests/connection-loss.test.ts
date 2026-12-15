@@ -7,25 +7,44 @@ const config = { user: 'postgres', database: 'pg_ds_test_connection_loss' };
 const dataSource = new PostgresDataSource('connection-loss-test', config);
 
 let admin: Client;
-let terminateAttempts = 0;
 
-// Loses the connection the way a Postgres restart or failover would: the backend serving this
-// transaction goes away while the transaction still holds it.
+// Ends this transaction's backend the way a Postgres restart or failover would.
 async function terminateOwnBackend() {
-  ++terminateAttempts;
   const [{ pid }] = await dataSource.client<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
   await admin.query('SELECT pg_terminate_backend($1)', [pid]);
-  await dataSource.client`SELECT 1`;
-  return terminateAttempts;
 }
 
-const regTerminateOwnBackend = dataSource.registerTransaction(terminateOwnBackend);
+let failingQueryAttempts = 0;
 
-async function terminatedWorkflow() {
-  return await regTerminateOwnBackend();
+// The first attempt's own query fails on the lost connection, so the function has finished when the transaction fails.
+async function queryAfterConnectionLoss() {
+  if (++failingQueryAttempts === 1) {
+    await terminateOwnBackend();
+    await dataSource.client`SELECT 1`;
+  }
+  return failingQueryAttempts;
 }
 
-const regTerminatedWorkflow = DBOS.registerWorkflow(terminatedWorkflow);
+const regQueryAfterConnectionLoss = dataSource.registerTransaction(queryAfterConnectionLoss);
+const regQueryAfterConnectionLossWorkflow = DBOS.registerWorkflow(async () => regQueryAfterConnectionLoss(), {
+  name: 'queryAfterConnectionLossWorkflow',
+});
+
+let runningAttempts = 0;
+
+// The first attempt is still running, waiting on something else, when its connection drops.
+async function waitAcrossConnectionLoss() {
+  if (++runningAttempts === 1) {
+    await terminateOwnBackend();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return runningAttempts;
+}
+
+const regWaitAcrossConnectionLoss = dataSource.registerTransaction(waitAcrossConnectionLoss);
+const regWaitAcrossConnectionLossWorkflow = DBOS.registerWorkflow(async () => regWaitAcrossConnectionLoss(), {
+  name: 'waitAcrossConnectionLossWorkflow',
+});
 
 describe('PostgresDataSource connection loss', () => {
   beforeAll(async () => {
@@ -40,15 +59,27 @@ describe('PostgresDataSource connection loss', () => {
     await admin.end();
   });
 
-  // postgres.js may fail the transaction while its function still runs, so a retry could overlap that function.
-  // Shutdown waits out the pending query the lost connection leaves behind before closing it.
-  test('records a connection lost inside the transaction function, and still shuts down', async () => {
+  test('retries a transaction whose function failed on a lost connection', async () => {
     DBOS.setConfig({ name: 'pg-connection-loss-test' });
     await DBOS.launch();
     try {
-      const handle = await DBOS.startWorkflow(regTerminatedWorkflow)();
+      const handle = await DBOS.startWorkflow(regQueryAfterConnectionLossWorkflow)();
+      await expect(handle.getResult()).resolves.toBe(2);
+      const steps = await DBOS.listWorkflowSteps(handle.workflowID);
+      expect(steps?.[0].error).toBeNull();
+    } finally {
+      await DBOS.shutdown();
+    }
+  }, 30000);
+
+  // postgres.js fails the transaction while its function still runs, so a retry could overlap that function.
+  test('records a connection lost while the function still runs', async () => {
+    DBOS.setConfig({ name: 'pg-connection-loss-test' });
+    await DBOS.launch();
+    try {
+      const handle = await DBOS.startWorkflow(regWaitAcrossConnectionLossWorkflow)();
       await expect(handle.getResult()).rejects.toThrow();
-      expect(terminateAttempts).toBe(1);
+      expect(runningAttempts).toBe(1);
       const steps = await DBOS.listWorkflowSteps(handle.workflowID);
       expect(steps?.[0].error).not.toBeNull();
     } finally {

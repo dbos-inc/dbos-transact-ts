@@ -11,8 +11,7 @@ let admin: Client;
 
 let terminateAttempts = 0;
 
-// Loses the connection the way a Postgres restart or failover would: the backend serving this
-// transaction goes away while the transaction still holds the client. Only the first attempt does.
+// On its first attempt only, ends this transaction's backend the way a Postgres restart or failover would.
 async function terminateOwnBackend() {
   if (++terminateAttempts > 1) return terminateAttempts;
   const { rows } = await sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(dataSource.client);
