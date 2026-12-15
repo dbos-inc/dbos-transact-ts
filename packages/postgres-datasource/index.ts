@@ -39,6 +39,9 @@ type Options = postgres.Options<{}>;
 
 const asyncLocalCtx = new AsyncLocalStorage<PostgresDataSourceContext>();
 
+// How long shutdown waits for in-flight queries before closing the connections under them.
+const DESTROY_TIMEOUT_SEC = 5;
+
 // postgres.js codes for a connection that failed or dropped; CONNECTION_ENDED and CONNECTION_DESTROYED mean `sql.end()`.
 const POSTGRES_JS_CONNECTION_LOST = new Set(['CONNECT_TIMEOUT', 'CONNECTION_CLOSED']);
 
@@ -92,7 +95,8 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
   async destroy(): Promise<void> {
     const db = this.#dbField;
     this.#dbField = undefined;
-    await db?.end();
+    // Bounded, as a query on a connection lost inside `sql.begin` can stay pending and hold `end()` forever.
+    await db?.end({ timeout: DESTROY_TIMEOUT_SEC });
   }
 
   get #db(): Sql {
