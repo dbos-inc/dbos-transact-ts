@@ -5,7 +5,7 @@ import {
   RecordedTransactionStep,
   runDataSourceTransaction,
 } from '../src/datasource';
-import { DBOSWorkflowCancelledError } from '../src/error';
+import { DBOSWorkflowCancelledError, DBOSWorkflowConflictError } from '../src/error';
 import { dbRetryConfig } from '../src/utils';
 import { SuperJSON } from 'superjson';
 
@@ -194,5 +194,68 @@ describe('runDataSourceTransaction retries', () => {
     );
     expect(ds.attempts).toBe(1);
     expect(ds.recordErrorCalls).toBe(0);
+  });
+
+  test('throws a checkpoint lookup failure that is not transient, without running the transaction', async () => {
+    const ds = new FakeDataSource([]);
+    ds.checkFailures.push(new Error('permission denied for table transaction_completion'));
+    await expect(runDataSourceTransaction(ds.options({ saveResults: true }))).rejects.toThrow('permission denied');
+    expect(ds.attempts).toBe(0);
+  });
+
+  test('rethrows a lost workflow ownership without recording it', async () => {
+    const ds = new FakeDataSource([{ at: 'body', error: new DBOSWorkflowConflictError('wf') }]);
+    await expect(runDataSourceTransaction(ds.options({ saveResults: true }))).rejects.toThrow(
+      DBOSWorkflowConflictError,
+    );
+    expect(ds.attempts).toBe(1);
+    expect(ds.recordErrorCalls).toBe(0);
+  });
+
+  test('replays the outcome a concurrent execution recorded first', async () => {
+    const ds = new FakeDataSource([]);
+    const options = ds.options({
+      saveResults: true,
+      attempt: () => {
+        ds.recorded = { output: SuperJSON.stringify('winner') };
+        return Promise.reject(new DBOSStepAlreadyRecordedError('wf', 1));
+      },
+    });
+    await expect(runDataSourceTransaction(options)).resolves.toBe('winner');
+    expect(ds.recordErrorCalls).toBe(0);
+  });
+
+  test('keeps retrying when the cancellation check itself fails', async () => {
+    const ds = new FakeDataSource([{ at: 'start', error: poolTimeout() }]);
+    DBOSExecutor.globalInstance = {
+      logger: { warn: () => {} },
+      systemDatabase: { checkIfCanceled: () => Promise.reject(new Error('system database unreachable')) },
+    } as unknown as DBOSExecutor;
+    await expect(runDataSourceTransaction(ds.options({ saveResults: true }))).resolves.toBe('done');
+    expect(ds.attempts).toBe(2);
+  });
+
+  test('waits for a user function the driver abandoned before retrying', async () => {
+    const ds = new FakeDataSource([]);
+    let abandonedFinished = false;
+    let retryStartedAfterIt: boolean | undefined;
+    const options = ds.options({
+      saveResults: true,
+      attempt: async (body) => {
+        if (ds.attempts++ === 0) {
+          // The driver gives up on the transaction while the user function is still running.
+          void body(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            abandonedFinished = true;
+            return 'late';
+          }).catch(() => {});
+          throw new Error('Connection terminated unexpectedly');
+        }
+        retryStartedAfterIt = abandonedFinished;
+        return body(() => Promise.resolve('done'));
+      },
+    });
+    await expect(runDataSourceTransaction(options)).resolves.toBe('done');
+    expect(retryStartedAfterIt).toBe(true);
   });
 });

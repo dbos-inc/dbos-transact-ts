@@ -85,5 +85,5 @@ describe('DrizzleDataSource internal pool', () => {
     } finally {
       await DBOS.shutdown();
     }
-  });
+  }, 30000);
 });

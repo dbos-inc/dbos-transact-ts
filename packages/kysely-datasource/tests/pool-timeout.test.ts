@@ -6,6 +6,9 @@ import { Database, dropDB, ensureDB } from './test-helpers';
 const config = { user: 'postgres', database: 'kysely_ds_test_pool_timeout', max: 1, connectionTimeoutMillis: 100 };
 const dataSource = new KyselyDataSource<Database>('pool-timeout-test', config);
 
+// Long enough for a transaction waiting on the full pool to time out at least once.
+const holdMS = 500;
+
 async function returnDone() {
   return Promise.resolve('done');
 }
@@ -18,7 +21,37 @@ async function poolTimeoutWorkflow() {
 
 const regPoolTimeoutWorkflow = DBOS.registerWorkflow(poolTimeoutWorkflow);
 
+// Start `run` while another transaction holds the pool's only connection, and release it after `holdMS`.
+async function withPoolHeld<T>(run: () => Promise<T>): Promise<T> {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let holding!: () => void;
+  const held = new Promise<void>((resolve) => (holding = resolve));
+  const holder = dataSource.runTransaction(
+    async () => {
+      holding();
+      await released;
+    },
+    { name: 'holdConnection' },
+  );
+  try {
+    await held;
+    const result = run();
+    result.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, holdMS));
+    release();
+    await holder;
+    return await result;
+  } finally {
+    // A failure before the release must not leave the connection held through shutdown.
+    release();
+    await holder.catch(() => {});
+  }
+}
+
 describe('KyselyDataSource pool timeout', () => {
+  let retryWarnings: jest.SpyInstance;
+
   beforeAll(async () => {
     const admin = new Client({ user: config.user, database: 'postgres' });
     await admin.connect();
@@ -31,38 +64,31 @@ describe('KyselyDataSource pool timeout', () => {
     }
   });
 
-  test('retries a transaction that times out waiting for a pooled connection', async () => {
+  beforeEach(async () => {
     DBOS.setConfig({ name: 'kysely-pool-timeout-test' });
     await DBOS.launch();
-    const warn = jest.spyOn(console, 'warn');
-    try {
-      // Hold the pool's only connection in a transaction of its own.
-      let release!: () => void;
-      const released = new Promise<void>((resolve) => (release = resolve));
-      let holding!: () => void;
-      const held = new Promise<void>((resolve) => (holding = resolve));
-      const holder = dataSource.runTransaction(
-        async () => {
-          holding();
-          await released;
-        },
-        { name: 'holdConnection' },
-      );
-      await held;
-
-      const handle = await DBOS.startWorkflow(regPoolTimeoutWorkflow)();
-      // Long enough for the workflow's transaction to time out on the full pool at least once.
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      release();
-      await holder;
-
-      await expect(handle.getResult()).resolves.toBe('done');
-      expect(warn.mock.calls.some((args) => String(args[0]).includes('transient database error'))).toBe(true);
-      const steps = await DBOS.listWorkflowSteps(handle.workflowID);
-      expect(steps?.[0].error).toBeNull();
-    } finally {
-      warn.mockRestore();
-      await DBOS.shutdown();
-    }
+    retryWarnings = jest.spyOn(DBOS.logger, 'warn');
   });
+
+  afterEach(async () => {
+    retryWarnings.mockRestore();
+    await DBOS.shutdown();
+  });
+
+  const retried = () =>
+    retryWarnings.mock.calls.some((args: unknown[]) => String(args[0]).includes('transient database error'));
+
+  test('retries a workflow transaction whose checkpoint lookup times out on a full pool', async () => {
+    const handle = await withPoolHeld(() => DBOS.startWorkflow(regPoolTimeoutWorkflow)());
+    await expect(handle.getResult()).resolves.toBe('done');
+    expect(retried()).toBe(true);
+    const steps = await DBOS.listWorkflowSteps(handle.workflowID);
+    expect(steps?.[0].error).toBeNull();
+  }, 30000);
+
+  // Outside a workflow there is no checkpoint lookup, so the transaction's own start meets the full pool.
+  test('retries a transaction that times out starting on a full pool', async () => {
+    await expect(withPoolHeld(() => regReturnDone())).resolves.toBe('done');
+    expect(retried()).toBe(true);
+  }, 30000);
 });

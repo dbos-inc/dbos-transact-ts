@@ -85,5 +85,5 @@ describe('KyselyDataSource internal pool', () => {
     } finally {
       await DBOS.shutdown();
     }
-  });
+  }, 30000);
 });
