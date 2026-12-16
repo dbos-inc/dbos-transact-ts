@@ -1110,8 +1110,6 @@ export class DBOSExecutor {
     const startTime = Date.now();
     const wfid = lctx.workflowId!;
 
-    await this.systemDatabase.checkIfCanceled(wfid);
-
     const span = this.tracer.startSpan(stepFnName, {
       operationUUID: wfid,
       operationType: OperationType.STEP,
@@ -1181,12 +1179,14 @@ export class DBOSExecutor {
         while (result === dbosNull && attemptNum++ < (maxAttempts ?? 3)) {
           // Every delay, the first included, is capped at maxIntervalSeconds.
           const delaySeconds = retryDelaySeconds(intervalSeconds, backoffRate, maxIntervalSeconds, attemptNum - 1);
-          // Outside the try so workflow cancellation propagates immediately instead of consuming the remaining attempts
-          await this.systemDatabase.checkIfCanceled(wfid).catch(endSpanAndRethrow);
-          // The workflow is not cancelled, so a fired signal reports a reversed cancel: give this attempt a fresh one
-          if (cancelWatch.cancelled) {
-            cancelWatch.release();
-            cancelWatch = this.systemDatabase.watchForCancellation(wfid);
+          // Outside the try so cancellation stops the retries; the replay read already checked before the first attempt
+          if (attemptNum > 1) {
+            await this.systemDatabase.checkIfCanceled(wfid).catch(endSpanAndRethrow);
+            // The workflow is not cancelled, so a fired signal reports a reversed cancel: give this attempt a fresh one
+            if (cancelWatch.cancelled) {
+              cancelWatch.release();
+              cancelWatch = this.systemDatabase.watchForCancellation(wfid);
+            }
           }
           try {
             result = await invokeStepAttempt(attemptNum);

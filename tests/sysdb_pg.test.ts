@@ -4,10 +4,11 @@
 
 import { DBOS, DBOSClient, DBOSConfig } from '../src';
 import { DBOSExecutor } from '../src/dbos-executor';
+import { DBOS_FUNCNAME_RECV } from '../src/system_database';
 import { DBOSWorkflowCancelledError, DBOSWorkflowConflictError } from '../src/error';
 import { runWithTopContext } from '../src/context';
 import { sleepms } from '../src/utils';
-import { generateDBOSTestConfig, setUpDBOSTestSysDb, describeUnlessSharded, endTestPool } from './helpers';
+import { generateDBOSTestConfig, setUpDBOSTestSysDb, describeUnlessSharded, endTestPool, Event } from './helpers';
 
 import { randomUUID } from 'node:crypto';
 import { Client, Pool } from 'pg';
@@ -19,6 +20,13 @@ import { clearDebugTriggers, DEBUG_TRIGGER_INITWF_COMMIT, setDebugTrigger } from
 //  and with an immediate result, a delayed result, and lapsed timeout (if applicable).
 
 class PGSDBTests {
+  static release = new Event();
+
+  @DBOS.workflow()
+  static async waitForRelease() {
+    await PGSDBTests.release.wait();
+  }
+
   @DBOS.workflow()
   static async doRecv(topic: string, timeout: number) {
     return await DBOS.recv(topic, timeout);
@@ -280,30 +288,56 @@ describe('queued-wf-tests-simple', () => {
   // the message already recorded at that function ID, not consume the next one.
   test('recv-consume-is-idempotent-per-function-id', async () => {
     const workflowID = randomUUID();
-    await (await DBOS.startWorkflow(PGSDBTests, { workflowID }).returnAResult('done')).getResult();
-    await DBOS.send(workflowID, 'first', 'topic');
-    await DBOS.send(workflowID, 'second', 'topic');
+    PGSDBTests.release = new Event();
+    const handle = await DBOS.startWorkflow(PGSDBTests, { workflowID }).waitForRelease();
+    try {
+      await DBOS.send(workflowID, 'first', 'topic');
+      await DBOS.send(workflowID, 'second', 'topic');
 
-    const message = (r: { serializedValue: string | null }) =>
-      Promise.resolve(DBOSExecutor.globalInstance!.serializer.parse(r.serializedValue));
+      const message = (r: { serializedValue: string | null }) =>
+        Promise.resolve(DBOSExecutor.globalInstance!.serializer.parse(r.serializedValue));
+      // Consumed as the running execution, which still owns the workflow.
+      const ownerXid = (await sysDB().getWorkflowOwner(workflowID))!;
+      const consume = (functionID: number) =>
+        runWithTopContext({ workflowId: workflowID, ownerXid }, () =>
+          sysDB().recvConsume(workflowID, functionID, 'topic', Date.now()),
+        );
 
-    const first = await sysDB().recvConsume(workflowID, 7, 'topic', Date.now());
-    await expect(message(first)).resolves.toBe('first');
-    const again = await sysDB().recvConsume(workflowID, 7, 'topic', Date.now());
-    expect(again).toEqual(first);
+      const first = await consume(7);
+      await expect(message(first)).resolves.toBe('first');
+      const again = await consume(7);
+      expect(again).toEqual(first);
 
-    const next = await sysDB().recvConsume(workflowID, 8, 'topic', Date.now());
-    await expect(message(next)).resolves.toBe('second');
-    expect(next.serialization).toBe(first.serialization);
+      const next = await consume(8);
+      await expect(message(next)).resolves.toBe('second');
+      expect(next.serialization).toBe(first.serialization);
+    } finally {
+      PGSDBTests.release.set();
+    }
+    await handle.getResult();
   });
 
   test('recv-consume-non-owner-throws-conflict-error', async () => {
     const workflowID = randomUUID();
     await (await DBOS.startWorkflow(PGSDBTests, { workflowID }).returnAResult('done')).getResult();
-    await DBOS.send(workflowID, 'first', 'topic');
 
-    const first = await sysDB().recvConsume(workflowID, 7, 'topic', Date.now());
-    expect(first.serializedValue).toBeDefined();
+    // A recv recorded at step 7; key columns are those a sharded system database also needs.
+    const values: Record<string, unknown> = {
+      ...sysDB().wfValues(workflowID),
+      workflow_uuid: workflowID,
+      function_id: 7,
+      function_name: DBOS_FUNCNAME_RECV,
+      output: JSON.stringify('first'),
+      started_at_epoch_ms: 1,
+      completed_at_epoch_ms: 1,
+    };
+    await sysDB().pool.query(
+      `INSERT INTO dbos.operation_outputs (${Object.keys(values).join(', ')})
+       VALUES (${Object.keys(values)
+         .map((_, i) => `$${i + 1}`)
+         .join(', ')})`,
+      Object.values(values),
+    );
 
     // A stale execution calling recvConsume with an outdated owner token must throw DBOSWorkflowConflictError
     await expect(

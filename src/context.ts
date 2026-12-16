@@ -59,6 +59,15 @@ export function currentOwnerXid(workflowID: string): string | undefined {
   return ctx.ownerXid;
 }
 
+/** The ownership token of the execution writing a step for `workflowID`; throws outside that workflow's execution. */
+export function requireOwnerXid(workflowID: string): string {
+  const ownerXid = currentOwnerXid(workflowID);
+  if (ownerXid === undefined) {
+    throw new DBOSError(`Workflow ${workflowID} is writing a step outside its own execution`);
+  }
+  return ownerXid;
+}
+
 /** A child's default ID: its parent's plus the call number, and the parent's key when the child's differs. */
 export function childWorkflowID(
   parentID: string,

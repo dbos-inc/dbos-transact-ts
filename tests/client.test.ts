@@ -10,7 +10,7 @@ import {
   setWfAndChildrenToPending,
   testUnlessSharded,
 } from './helpers';
-import { Client, PoolConfig } from 'pg';
+import { Client, Pool, PoolConfig } from 'pg';
 import { spawnSync } from 'child_process';
 import {
   DBOSQueueDuplicatedError,
@@ -19,7 +19,7 @@ import {
   DBOSInvalidQueuePriorityError,
 } from '../src/error';
 import { randomUUID } from 'crypto';
-import { DBOSConfig } from '../src/dbos-executor';
+import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
 import { DEFAULT_POOL_SIZE } from '../src/system_database';
 import { isPartitionedQueue } from '../src/wfqueue';
 
@@ -192,6 +192,23 @@ describe('DBOSClient', () => {
       expect(sysdb.pollLimiter['available']).toBe(Math.floor(DEFAULT_POOL_SIZE / 2));
     } finally {
       await defaultClient.destroy();
+    }
+  });
+
+  test('system-database-connections-share-one-application-name', async () => {
+    // One name per kind of process, so a pooling router need not reset it when a server connection changes hands.
+    const connectionName = async (pool: Pool) => {
+      const { rows } = await pool.query<{ name: string }>("SELECT current_setting('application_name') AS name");
+      expect(rows[0].name).not.toContain(globalParams.executorID);
+      return rows[0].name;
+    };
+    await DBOS.launch();
+    expect(await connectionName(DBOSExecutor.globalInstance!.systemDatabase.pool)).toBe('dbos_transact');
+    const client = await DBOSClient.create({ systemDatabaseUrl });
+    try {
+      expect(await connectionName(client['systemDatabase'].pool)).toBe('dbos_transact_client');
+    } finally {
+      await client.destroy();
     }
   });
 
