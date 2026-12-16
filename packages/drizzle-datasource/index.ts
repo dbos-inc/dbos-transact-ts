@@ -49,6 +49,7 @@ export interface transaction_completion {
 
 interface DrizzleConnection {
   readonly db: NodePgDatabase<{ [key: string]: object }>;
+  readonly pool: Pool;
   end(): Promise<void>;
 }
 
@@ -76,7 +77,7 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       guardDataSourcePoolPG(driver, 'DrizzleDataSource');
     }
     const db = drizzle({ client: driver, schema: this.entities });
-    this.#connection = { db, end: this.#userProvidedPool ? async () => {} : () => driver.end() };
+    this.#connection = { db, pool: driver, end: this.#userProvidedPool ? async () => {} : () => driver.end() };
     await conn?.end();
 
     if (this.options.runMigrations === false) {
@@ -100,6 +101,13 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     this.#connection = undefined;
 
     await conn?.end();
+  }
+
+  get #pool(): Pool {
+    if (!this.#connection) {
+      throw new Error(`DataSource ${this.name} is not initialized.`);
+    }
+    return this.#connection.pool;
   }
 
   get #drizzle(): NodePgDatabase<{ [key: string]: object }> {
@@ -192,30 +200,37 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body) =>
-        this.#drizzle.transaction(
-          (client) =>
-            body(async () => {
-              // execute user's transaction function
-              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-                return await func.call(target, ...args);
-              });
+      attempt: async (body) => {
+        // drizzle never releases a pooled client whose BEGIN failed, so each attempt holds and releases its own.
+        const poolClient = await this.#pool.connect();
+        try {
+          return await drizzle({ client: poolClient, schema: this.entities }).transaction(
+            (client) =>
+              body(async () => {
+                // execute user's transaction function
+                const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+                  return await func.call(target, ...args);
+                });
 
-              // save the output of read/write transactions
-              if (saveResults) {
-                await DrizzleTransactionHandler.#recordOutput(
-                  client,
-                  workflowID,
-                  stepID!,
-                  SuperJSON.stringify(result),
-                  this.schemaName,
-                );
-              }
+                // save the output of read/write transactions
+                if (saveResults) {
+                  await DrizzleTransactionHandler.#recordOutput(
+                    client,
+                    workflowID,
+                    stepID!,
+                    SuperJSON.stringify(result),
+                    this.schemaName,
+                  );
+                }
 
-              return result;
-            }),
-          { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
-        ),
+                return result;
+              }),
+            { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
+          );
+        } finally {
+          poolClient.release();
+        }
+      },
       isDriverQueryError: (error) => error instanceof DrizzleQueryError,
     });
   }

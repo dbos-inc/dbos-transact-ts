@@ -48,6 +48,20 @@ function isKnexAcquireTimeout(error: unknown): boolean {
   );
 }
 
+// knex settles the transaction as soon as user code commits or rolls it back, while that code may still be running.
+function reportUserEnd(client: Knex.Transaction, onEnd: () => void): Knex.Transaction {
+  return new Proxy(client, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown;
+      if ((prop !== 'commit' && prop !== 'rollback') || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        onEnd();
+        return Reflect.apply(value, target, args) as unknown;
+      };
+    },
+  });
+}
+
 function knexExecutor(knexDB: Knex): DataSourceSQLExecutor {
   return async (sql) => (await knexDB.raw<{ rows: Record<string, unknown>[] }>(sql)).rows;
 }
@@ -189,14 +203,16 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body) =>
+      attempt: (body, forbidRetry) =>
         this.#knexDB.transaction<Return>(
           (client) => {
             // knex calls this even when BEGIN failed, so the user function must not run in an already-ended transaction.
             if (client.isCompleted()) return Promise.reject(new Error('The transaction failed to begin'));
+            // A commit by user code may have landed without its output, so the attempt must not be retried.
+            const userClient = reportUserEnd(client, forbidRetry);
             return body(async () => {
               // execute user's transaction function
-              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+              const result = await asyncLocalCtx.run({ client: userClient, owner: this }, async () => {
                 return await func.call(target, ...args);
               });
 

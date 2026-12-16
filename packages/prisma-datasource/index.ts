@@ -223,8 +223,10 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
       attempt: async (body) =>
         (await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
-          (client) =>
-            body(async () => {
+          async (client) => {
+            // Prisma has no read-only option, and a retried commit relies on a read-only transaction not writing.
+            if (readOnly) await client.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+            return body(async () => {
               // execute user's transaction function
               const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
                 return await func.call(target, ...args);
@@ -242,7 +244,8 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
               }
 
               return result;
-            }),
+            });
+          },
           { isolationLevel: config?.isolationLevel },
         )) as Return,
       isDriverRetriable: isPrismaConnectionError,

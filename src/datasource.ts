@@ -379,7 +379,7 @@ export interface DataSourceTransactionOptions<Return> {
   checkExecution: () => Promise<RecordedTransactionStep | undefined>;
   recordError: (serializedError: string) => Promise<void>;
   /** Run one transaction, passing the user function and its output recording through `body` inside it. */
-  attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>) => Promise<Return>;
+  attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>, forbidRetry: () => void) => Promise<Return>;
   /** The driver's own transient connection failures, checked against every error in the chain. */
   isDriverRetriable?: (error: unknown) => boolean;
   /** Whether an error in the chain came from one of the driver's queries, so a network failure in it is the database's. */
@@ -513,17 +513,23 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       return replayRecordedStep<Return>(recorded);
     }
 
-    const progress = { phase: 'start' as TransactionPhase, functionRunning: false };
+    const progress = { phase: 'start' as TransactionPhase, functionRunning: false, retryForbidden: false };
     try {
-      return await options.attempt(async (fn) => {
-        progress.phase = 'body';
-        progress.functionRunning = true;
-        const result = await fn().finally(() => {
-          progress.functionRunning = false;
-        });
-        progress.phase = 'commit';
-        return result;
-      });
+      return await options.attempt(
+        async (fn) => {
+          progress.phase = 'body';
+          progress.functionRunning = true;
+          const result = await fn().finally(() => {
+            progress.functionRunning = false;
+          });
+          progress.phase = 'commit';
+          return result;
+        },
+        () => {
+          // The attempt ended in a way the outcome checks cannot see, such as user code committing it.
+          progress.retryForbidden = true;
+        },
+      );
     } catch (error) {
       if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
         return await replayConflictingStep();
@@ -531,7 +537,9 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       // The new owner wins; recording an error here would replay it as this step's outcome.
       if (error instanceof DBOSWorkflowConflictError) throw error;
 
-      const retryKind = transactionRetryKind(error, progress.phase, progress.functionRunning, options);
+      const retryKind = progress.retryForbidden
+        ? undefined
+        : transactionRetryKind(error, progress.phase, progress.functionRunning, options);
       if (retryKind !== undefined) {
         await waitToRetry(retryKind, error);
         continue;
