@@ -167,6 +167,8 @@ export interface ShardedSystemDatabaseOptions {
   appName?: string;
   observabilityQueryTimeoutMs?: number;
   idleTransactionTimeoutMs?: number;
+  // The application_name its connections report; defaults to 'dbos_transact'.
+  connectionName?: string;
 }
 
 export type ShardedSystemDatabaseFactory = new (options: ShardedSystemDatabaseOptions) => SystemDatabase;

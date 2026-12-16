@@ -42,7 +42,6 @@ export type {
   workflow_status,
 } from '../schemas/system_db_schema';
 import {
-  globalParams,
   cancellableSleep,
   dbRetryConfig,
   INTERNAL_QUEUE_NAME,
@@ -1115,6 +1114,7 @@ function createBaseSystemDatabase(options: SystemDatabaseOptions): SystemDatabas
       appName: options.appName,
       observabilityQueryTimeoutMs: options.observabilityQueryTimeoutMs,
       idleTransactionTimeoutMs: options.idleTransactionTimeoutMs,
+      connectionName: options.connectionName,
     });
   }
   return new SystemDatabase(
@@ -1130,6 +1130,7 @@ function createBaseSystemDatabase(options: SystemDatabaseOptions): SystemDatabas
     options.appName,
     options.observabilityQueryTimeoutMs,
     options.idleTransactionTimeoutMs,
+    options.connectionName,
   );
 }
 
@@ -1249,6 +1250,8 @@ export class SystemDatabase {
     readonly appName?: string,
     observabilityQueryTimeoutMs: number = DEFAULT_OBSERVABILITY_QUERY_TIMEOUT_MS,
     idleTransactionTimeoutMs: number = DEFAULT_IDLE_TRANSACTION_TIMEOUT_MS,
+    // One name for every process, so a pooling router need not reset it when a server connection changes hands.
+    connectionName: string = 'dbos_transact',
   ) {
     this.schemaName = schemaName;
     this.shouldUseDBNotifications = useListenNotify;
@@ -1272,7 +1275,7 @@ export class SystemDatabase {
       const systemPoolConfig: PoolConfig & { verify?: PoolVerify } = {
         ...getClientConfig(systemDatabaseUrl),
         // This sets the application_name column in pg_stat_activity
-        application_name: `dbos_transact_${globalParams.executorID}_${globalParams.appVersion}`,
+        application_name: connectionName,
         max: sysDbPoolSize,
       };
       if (timeoutMs !== undefined) {

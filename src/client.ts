@@ -406,6 +406,7 @@ export class DBOSClient {
       observabilityQueryTimeoutMs,
       idleTransactionTimeoutMs: systemDatabaseIdleTransactionTimeoutMs,
       sharding,
+      connectionName: 'dbos_transact_client',
     });
     const client = new DBOSClient(serializer ?? DBOSJSON, clientLogger, systemDatabase, undefined, applicationName);
     if (ExternalStorage !== undefined) {
