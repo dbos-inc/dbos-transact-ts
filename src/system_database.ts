@@ -2295,9 +2295,9 @@ export class SystemDatabase {
   }
 
   // Record a workflow's terminal outcome (SUCCESS or ERROR), reporting whether
-  // the write landed. The write applies only to a PENDING row still owned by
-  // ownerXid, which defaults to the calling execution's token; a caller
-  // outside the workflow's context passes it explicitly or goes unchecked.
+  // the write landed. The write applies only to a row still owned by ownerXid,
+  // which defaults to the calling execution's token; a caller outside the
+  // workflow's context must pass it.
   //
   // Returning false means the row was CANCELLED, dead-lettered, already
   // terminal, handed to another execution (e.g. by a concurrent resume or
@@ -2310,14 +2310,18 @@ export class SystemDatabase {
     ownerXid: string | undefined,
   ): Promise<boolean> {
     ownerXid ??= currentOwnerXid(workflowID);
+    if (ownerXid === undefined) {
+      throw new DBOSError(`No ownership token for workflow ${workflowID}`);
+    }
     if (!(await this.outcomeInOneStatement())) {
       return await this.#recordWorkflowOutcomeInTransaction(workflowID, status, outcome, ownerXid);
     }
     const wakes = await this.#wakesResultWaiters();
     // One autocommit round trip; the upsert reads the UPDATE's rows, so the output lands only with the status.
-    const params: unknown[] = [status, StatusString.PENDING, outcome.output ?? null, outcome.error ?? null];
+    const params: unknown[] = [status, outcome.output ?? null, outcome.error ?? null];
     const target = this.wf(undefined, workflowID, params);
-    const owned = ownerXid !== undefined ? `AND owner_xid = $${params.push(ownerXid)}` : '';
+    // A held token implies PENDING; a status predicate can lure the planner off the primary key.
+    const owned = `AND owner_xid = $${params.push(ownerXid)}`;
     const keys = this.wfValues(workflowID);
     const keyColumns = Object.keys(keys);
     const keyExprs = Object.values(keys).map((value) => `$${params.push(value)}::text`);
@@ -2340,11 +2344,11 @@ export class SystemDatabase {
              owner_xid = NULL,
              updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint,
              completed_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint${this.archiveSet()}
-         WHERE ${target} AND status = $2 ${owned}
+         WHERE ${target} ${owned}
          RETURNING ${wakes ? 'result_waiter_ids' : '1'}
        ), stored AS (
          INSERT INTO "${this.schemaName}".workflow_output (${[...keyColumns, 'workflow_uuid', 'output', 'error'].join(', ')})
-         SELECT ${[...keyExprs, workflowParam, '$3::text', '$4::text'].join(', ')}
+         SELECT ${[...keyExprs, workflowParam, '$2::text', '$3::text'].join(', ')}
          WHERE EXISTS (SELECT 1 FROM updated)
          -- EXCLUDED is the row this INSERT proposed, so these are the values above.
          ON CONFLICT (${this.keyConflict('workflow_uuid')}) DO UPDATE SET output = EXCLUDED.output, error = EXCLUDED.error
@@ -2419,7 +2423,7 @@ export class SystemDatabase {
     workflowID: string,
     status: (typeof StatusString)[keyof typeof StatusString],
     outcome: { output?: string | null; error?: string | null },
-    ownerXid: string | undefined,
+    ownerXid: string,
   ): Promise<boolean> {
     const client = await this.connect();
     let committed = false;
@@ -2428,7 +2432,8 @@ export class SystemDatabase {
       const rowCount = await this.updateWorkflowStatus(client, workflowID, status, {
         // A finished workflow has no owner.
         update: { resetDeduplicationID: true, setCompletedAt: true, ownerXid: null },
-        where: { status: StatusString.PENDING, ownerXid },
+        // As in #recordWorkflowOutcome: the owner check alone implies PENDING.
+        where: { ownerXid },
         throwOnFailure: false,
       });
       if (rowCount === 0) {

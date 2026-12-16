@@ -129,7 +129,7 @@ async function encodeError(message: string) {
 }
 
 // Take the row away from the blocked run, standing in for the concurrent
-// resume/recovery/cancel that would do it in production.
+// resume/recovery/cancel that would do it in production (each clears the owner).
 async function rewriteRowWith(
   client: Client,
   workflowID: string,
@@ -138,7 +138,7 @@ async function rewriteRowWith(
 ) {
   await client.query(
     `UPDATE dbos.workflow_status
-     SET status=$1, output=$2, error=$3, serialization=COALESCE($4, serialization)
+     SET status=$1, output=$2, error=$3, serialization=COALESCE($4, serialization), owner_xid=NULL
      WHERE workflow_uuid=$5`,
     [status, fields.output ?? null, fields.error ?? null, fields.serialization ?? null, workflowID],
   );
