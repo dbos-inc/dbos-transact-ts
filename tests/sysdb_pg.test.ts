@@ -4,6 +4,7 @@
 
 import { DBOS, DBOSClient, DBOSConfig } from '../src';
 import { DBOSExecutor } from '../src/dbos-executor';
+import { DBOS_FUNCNAME_RECV } from '../src/system_database';
 import { DBOSWorkflowCancelledError, DBOSWorkflowConflictError } from '../src/error';
 import { runWithTopContext } from '../src/context';
 import { sleepms } from '../src/utils';
@@ -300,10 +301,24 @@ describe('queued-wf-tests-simple', () => {
   test('recv-consume-non-owner-throws-conflict-error', async () => {
     const workflowID = randomUUID();
     await (await DBOS.startWorkflow(PGSDBTests, { workflowID }).returnAResult('done')).getResult();
-    await DBOS.send(workflowID, 'first', 'topic');
 
-    const first = await sysDB().recvConsume(workflowID, 7, 'topic', Date.now());
-    expect(first.serializedValue).toBeDefined();
+    // A recv recorded at step 7; key columns are those a sharded system database also needs.
+    const values: Record<string, unknown> = {
+      ...sysDB().wfValues(workflowID),
+      workflow_uuid: workflowID,
+      function_id: 7,
+      function_name: DBOS_FUNCNAME_RECV,
+      output: JSON.stringify('first'),
+      started_at_epoch_ms: 1,
+      completed_at_epoch_ms: 1,
+    };
+    await sysDB().pool.query(
+      `INSERT INTO dbos.operation_outputs (${Object.keys(values).join(', ')})
+       VALUES (${Object.keys(values)
+         .map((_, i) => `$${i + 1}`)
+         .join(', ')})`,
+      Object.values(values),
+    );
 
     // A stale execution calling recvConsume with an outdated owner token must throw DBOSWorkflowConflictError
     await expect(

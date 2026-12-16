@@ -66,6 +66,8 @@ const jestDescribe = typeof describe === 'undefined' ? undefined : describe;
 /** For tests a sharded run can't serve: refused features, writes to unkeyed tables, own databases, batch timing. */
 export const testUnlessSharded = (usingSharding() ? jestTest?.skip : jestTest) as jest.It;
 export const describeUnlessSharded = (usingSharding() ? jestDescribe?.skip : jestDescribe) as jest.Describe;
+/** For tests of a mechanism only a sharded run uses. */
+export const testIfSharded = (usingSharding() ? jestTest : jestTest?.skip) as jest.It;
 
 /** The local test database: the system database of an unsharded run, and the user database of either. */
 export function localTestDatabaseUrl(): string {

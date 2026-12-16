@@ -11,10 +11,12 @@ import {
   retryUntilSuccess,
   setUpDBOSTestSysDb,
   setWfAndChildrenToPending,
+  testIfSharded,
 } from './helpers';
 import { randomUUID } from 'node:crypto';
 import { Client, PoolClient } from 'pg';
 import { DBOSStepNondeterminismError, DBOSWorkflowCancelledError } from '../src/error';
+import { runWithTopContext } from '../src/context';
 
 class Handoff {
   static release = new Event();
@@ -725,15 +727,26 @@ describe('run-workflow-once-tests', () => {
     // execution recording different things, so the second write is nondeterminism.
     Handoff.reset();
     const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
-    const handle = await DBOS.startWorkflow(Handoff).childWorkflow();
-    await expect(handle.getResult()).resolves.toBe('child');
-    const workflowID = handle.workflowID;
-    const now = Date.now();
-    await sysdb.recordOperationResult(workflowID, 10, 'child.wf', true, now, now, { childWorkflowID: randomUUID() });
-    // A far-future completion time, so it cannot equal the child row's.
-    await expect(
-      sysdb.recordOperationResult(workflowID, 10, 'a.step', true, now, now + 3_600_000, { output: '1' }),
-    ).rejects.toThrow(DBOSStepNondeterminismError);
+    const workflowID = randomUUID();
+    const handle = await DBOS.startWorkflow(Handoff, { workflowID }).cancelledWorkflow();
+    try {
+      await retryUntilSuccess(() => expect(Handoff.blockedCalls).toBe(1));
+      // Written as the running execution, which still owns the workflow.
+      const ownerXid = (await sysdb.getWorkflowOwner(workflowID))!;
+      const now = Date.now();
+      await runWithTopContext({ workflowId: workflowID, ownerXid }, async () => {
+        await sysdb.recordOperationResult(workflowID, 10, 'child.wf', true, now, now, {
+          childWorkflowID: randomUUID(),
+        });
+        // A far-future completion time, so it cannot equal the child row's.
+        await expect(
+          sysdb.recordOperationResult(workflowID, 10, 'a.step', true, now, now + 3_600_000, { output: '1' }),
+        ).rejects.toThrow(DBOSStepNondeterminismError);
+      });
+    } finally {
+      Handoff.release.set();
+    }
+    await expect(handle.getResult()).resolves.toBe('blocked');
   });
 
   test('child-init-is-atomic-with-the-parent-step', async () => {
@@ -768,7 +781,8 @@ describe('run-workflow-once-tests', () => {
     expect(steps![0].childWorkflowID).toBe(childID);
   });
 
-  test('owner-check-blocks-a-hand-off-until-commit', async () => {
+  // Unsharded, the check and the step write are one statement, so no hand-off can land between them.
+  testIfSharded('owner-check-blocks-a-hand-off-until-commit', async () => {
     // A hand-off waits for an open ownership check's transaction, so it cannot land before the write.
     Handoff.reset();
     const sysdb = DBOSExecutor.globalInstance!.systemDatabase;

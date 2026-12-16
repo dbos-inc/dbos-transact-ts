@@ -52,7 +52,7 @@ import {
   sleepms,
 } from './utils';
 import { GlobalLogger } from './telemetry/logs';
-import { currentDbRetryAbortSignal, currentOwnerXid, getCurrentContextStore } from './context';
+import { currentDbRetryAbortSignal, currentOwnerXid, getCurrentContextStore, requireOwnerXid } from './context';
 import { QueueRateLimit, WorkflowQueue } from './wfqueue';
 import { AsyncResource } from 'async_hooks';
 import { createHash, randomUUID } from 'crypto';
@@ -2635,7 +2635,7 @@ export class SystemDatabase {
     await this.ownKey(workflowID, options.ownerKey, async () => {
       const client = await this.connect();
       try {
-        await this.inTransaction(client, () =>
+        await this.#runStepWrite(client, () =>
           this.recordOperationResultInternal(
             client,
             workflowID,
@@ -6922,8 +6922,10 @@ export class SystemDatabase {
       childValues?: Record<string, unknown>;
     } = {},
   ): Promise<void> {
-    const ownerXid = options.ownerChecked ? undefined : currentOwnerXid(workflowID);
-    if (ownerXid !== undefined) {
+    const ownerXid = options.ownerChecked ? undefined : requireOwnerXid(workflowID);
+    // A sharded database's router takes plain statements, so it checks ownership separately.
+    const fused = ownerXid !== undefined && !this.sharded;
+    if (ownerXid !== undefined && !fused) {
       await this.checkOwner(client, workflowID, ownerXid);
     }
     const values: Record<string, unknown> = {
@@ -6942,16 +6944,27 @@ export class SystemDatabase {
       application_name: this.appName ?? null,
     };
     const columns = Object.keys(values);
+    const params = Object.values(values);
+    const row = `${columns.map((_, i) => `$${i + 1}`).join(', ')}, (EXTRACT(EPOCH FROM now()) * 1000)::bigint`;
+    // The locking read of the status row gates the insert, and its lock holds until the write commits.
+    const source = fused
+      ? `SELECT ${row} FROM "${this.schemaName}".workflow_status
+         WHERE ${this.wf(undefined, workflowID, params)} AND owner_xid = $${params.push(ownerXid)}
+         FOR NO KEY UPDATE`
+      : `VALUES (${row})`;
     try {
       const out = await client.query<operation_outputs>(
         `INSERT INTO "${this.schemaName}".operation_outputs
          (${columns.join(', ')}, retention_timestamp)
-         VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')}, (EXTRACT(EPOCH FROM now()) * 1000)::bigint)
+         ${source}
          ON CONFLICT (${this.keyConflict('workflow_uuid', 'function_id')}) DO UPDATE
          SET completed_at_epoch_ms = operation_outputs.completed_at_epoch_ms
          RETURNING completed_at_epoch_ms;`,
-        Object.values(values),
+        params,
       );
+      if (fused && (out?.rowCount ?? 0) === 0) {
+        throw new DBOSWorkflowConflictError(workflowID);
+      }
       // A row already there with another completion time is this execution's own doing
       // (a retry carries the same time), so it is nondeterminism, not a duplicate.
       if (
@@ -6967,6 +6980,11 @@ export class SystemDatabase {
       }
       throw error;
     }
+  }
+
+  /** Run a lone step write: one fenced statement, or a transaction where a sharded database checks ownership separately. */
+  #runStepWrite<T>(client: PoolClient, fn: () => Promise<T>): Promise<T> {
+    return this.sharded ? this.inTransaction(client, fn) : fn();
   }
 
   /** Run `fn` in a READ COMMITTED transaction on `client`, so an ownership check holds its row lock until the write commits. */
@@ -7124,7 +7142,7 @@ export class SystemDatabase {
         }
         return JSON.parse(res.output!) as number;
       }
-      await this.inTransaction(client, () =>
+      await this.#runStepWrite(client, () =>
         this.recordOperationResultInternal(
           client,
           workflowID,
