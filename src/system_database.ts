@@ -2635,17 +2635,15 @@ export class SystemDatabase {
     await this.ownKey(workflowID, options.ownerKey, async () => {
       const client = await this.connect();
       try {
-        await this.#runStepWrite(client, () =>
-          this.recordOperationResultInternal(
-            client,
-            workflowID,
-            functionID,
-            functionName,
-            checkConflict,
-            startTimeEpochMs,
-            endTimeEpochMs,
-            { ...options, childValues },
-          ),
+        await this.recordOperationResultInternal(
+          client,
+          workflowID,
+          functionID,
+          functionName,
+          checkConflict,
+          startTimeEpochMs,
+          endTimeEpochMs,
+          { ...options, childValues },
         );
       } finally {
         client.release();
@@ -6923,11 +6921,6 @@ export class SystemDatabase {
     } = {},
   ): Promise<void> {
     const ownerXid = options.ownerChecked ? undefined : requireOwnerXid(workflowID);
-    // A sharded database's router takes plain statements, so it checks ownership separately.
-    const fused = ownerXid !== undefined && !this.sharded;
-    if (ownerXid !== undefined && !fused) {
-      await this.checkOwner(client, workflowID, ownerXid);
-    }
     const values: Record<string, unknown> = {
       ...this.wfValues(workflowID),
       workflow_uuid: workflowID,
@@ -6944,14 +6937,20 @@ export class SystemDatabase {
       application_name: this.appName ?? null,
     };
     const columns = Object.keys(values);
-    const params = Object.values(values);
-    const row = `${columns.map((_, i) => `$${i + 1}`).join(', ')}, (EXTRACT(EPOCH FROM now()) * 1000)::bigint`;
-    // The locking read of the status row gates the insert, and its lock holds until the write commits.
-    const source = fused
-      ? `SELECT ${row} FROM "${this.schemaName}".workflow_status
-         WHERE ${this.wf(undefined, workflowID, params)} AND owner_xid = $${params.push(ownerXid)}
-         FOR NO KEY UPDATE`
-      : `VALUES (${row})`;
+    const params: unknown[] = [];
+    const now = '(EXTRACT(EPOCH FROM now()) * 1000)::bigint';
+    let source: string;
+    if (ownerXid === undefined) {
+      source = `VALUES (${columns.map((c) => `$${params.push(values[c])}`).join(', ')}, ${now})`;
+    } else {
+      // Key columns come from the locked row, so a sharded database runs the whole write on that row's shard.
+      const fromRow = new Set([...Object.keys(this.wfValues(workflowID)), 'workflow_uuid']);
+      const row = columns.map((c) => (fromRow.has(c) ? `ws.${c}` : `$${params.push(values[c])}`));
+      // The locking read of the status row gates the insert, and its lock holds until the write commits.
+      source = `SELECT ${row.join(', ')}, ${now} FROM "${this.schemaName}".workflow_status ws
+         WHERE ${this.wf('ws', workflowID, params)} AND ws.owner_xid = $${params.push(ownerXid)}
+         FOR NO KEY UPDATE`;
+    }
     try {
       const out = await client.query<operation_outputs>(
         `INSERT INTO "${this.schemaName}".operation_outputs
@@ -6962,7 +6961,7 @@ export class SystemDatabase {
          RETURNING completed_at_epoch_ms;`,
         params,
       );
-      if (fused && (out?.rowCount ?? 0) === 0) {
+      if (ownerXid !== undefined && (out?.rowCount ?? 0) === 0) {
         throw new DBOSWorkflowConflictError(workflowID);
       }
       // A row already there with another completion time is this execution's own doing
@@ -6980,11 +6979,6 @@ export class SystemDatabase {
       }
       throw error;
     }
-  }
-
-  /** Run a lone step write: one fenced statement, or a transaction where a sharded database checks ownership separately. */
-  #runStepWrite<T>(client: PoolClient, fn: () => Promise<T>): Promise<T> {
-    return this.sharded ? this.inTransaction(client, fn) : fn();
   }
 
   /** Run `fn` in a READ COMMITTED transaction on `client`, so an ownership check holds its row lock until the write commits. */
@@ -7142,20 +7136,18 @@ export class SystemDatabase {
         }
         return JSON.parse(res.output!) as number;
       }
-      await this.#runStepWrite(client, () =>
-        this.recordOperationResultInternal(
-          client,
-          workflowID,
-          functionID,
-          DBOS_FUNCNAME_SLEEP,
-          false,
-          startTimeMs,
-          recordCompletionAtDeadline ? endTimeMs : startTimeMs,
-          {
-            output: DBOSPortableJSON.stringify(endTimeMs),
-            serialization: DBOSPortableJSON.name(),
-          },
-        ),
+      await this.recordOperationResultInternal(
+        client,
+        workflowID,
+        functionID,
+        DBOS_FUNCNAME_SLEEP,
+        false,
+        startTimeMs,
+        recordCompletionAtDeadline ? endTimeMs : startTimeMs,
+        {
+          output: DBOSPortableJSON.stringify(endTimeMs),
+          serialization: DBOSPortableJSON.name(),
+        },
       );
       return endTimeMs;
     } finally {
