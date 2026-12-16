@@ -929,12 +929,12 @@ function sqlStateLooksRetryable(sqlstate: string | undefined): boolean {
   return RETRY_SQLSTATE_PREFIXES.has(prefix);
 }
 
-function nodeErrnoLooksRetryable(e: AnyErr): boolean {
+export function nodeErrnoLooksRetryable(e: AnyErr): boolean {
   const code = e.code;
   return !!code && RETRY_NODE_ERRNOS.has(code);
 }
 
-function messageLooksLikeLostPgConnection(msg: string): boolean {
+export function messageLooksLikeLostPgConnection(msg: string): boolean {
   const m = msg.toLowerCase();
   return (
     m.includes('server closed the connection') ||
@@ -943,7 +943,7 @@ function messageLooksLikeLostPgConnection(msg: string): boolean {
   );
 }
 
-function messageLooksRetryable(msg: string): boolean {
+export function messageLooksRetryable(msg: string): boolean {
   const m = msg.toLowerCase();
   return (
     msg.includes('ECONNREFUSED') ||
@@ -988,13 +988,6 @@ export function retriableSQLState(err: unknown): boolean {
   for (const e of unwrapErrors(err)) {
     const anyErr = e as AnyErr;
     if (isPgDatabaseError(anyErr) && sqlStateLooksRetryable(anyErr.code)) return true;
-  }
-  return false;
-}
-
-export function pgConnectionLost(err: unknown): boolean {
-  for (const e of unwrapErrors(err)) {
-    if (e instanceof Error && e.message && messageLooksLikeLostPgConnection(e.message)) return true;
   }
   return false;
 }

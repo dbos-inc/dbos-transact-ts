@@ -48,6 +48,26 @@ interface KyselyDataSourceContext<DB> {
 
 const asyncLocalCtx = new AsyncLocalStorage();
 
+// kysely refuses transaction() on a Transaction but not startTransaction(), whose commit would end this one early.
+function refuseStartTransaction<DB>(client: Transaction<DB>): Transaction<DB> {
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'startTransaction') {
+        return () => {
+          throw new Error('calling the startTransaction method for a Transaction is not supported');
+        };
+      }
+      const value = Reflect.get(target, prop, target) as unknown;
+      if (typeof value !== 'function') return value;
+      // Called on the target, whose private fields a proxy cannot reach.
+      return (...args: unknown[]) => {
+        const result = Reflect.apply(value, target, args) as unknown;
+        return result instanceof Transaction ? refuseStartTransaction(result) : result;
+      };
+    },
+  });
+}
+
 function kyselyExecutor(db: Kysely<any>): DataSourceSQLExecutor {
   return async (text) => (await sql.raw<Record<string, unknown>>(text).execute(db)).rows;
 }
@@ -224,9 +244,12 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
         return trx.execute((client) =>
           body(async () => {
             // execute user's transaction function
-            const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-              return await func.call(target, ...args);
-            });
+            const result = await asyncLocalCtx.run(
+              { client: refuseStartTransaction(client), owner: this },
+              async () => {
+                return await func.call(target, ...args);
+              },
+            );
 
             // save the output of read/write transactions
             if (saveResults) {

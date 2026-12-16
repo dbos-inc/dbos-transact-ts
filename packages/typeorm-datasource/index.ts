@@ -17,7 +17,7 @@ import {
   verifyDataSourcePG,
   runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
-import { DataSource, type DataSourceOptions, EntityManager, QueryFailedError } from 'typeorm';
+import { DataSource, type DataSourceOptions, EntityManager, QueryFailedError, type QueryRunner } from 'typeorm';
 import { AsyncLocalStorage } from 'async_hooks';
 import { SuperJSON } from 'superjson';
 
@@ -37,6 +37,25 @@ const asyncLocalCtx = new AsyncLocalStorage<DBOSTypeOrmLocalCtx>();
 
 function typeOrmExecutor(db: DataSource | EntityManager): DataSourceSQLExecutor {
   return async (sql) => await db.query<Record<string, unknown>[]>(sql);
+}
+
+// User code can commit through the entity manager's query runner, after which a retry could apply the transaction twice.
+async function reportingUserCommit<T>(entityManager: EntityManager, onCommit: () => void, fn: () => Promise<T>) {
+  const runner: QueryRunner | undefined = entityManager.queryRunner;
+  if (!runner) return await fn();
+  const commit = runner.commitTransaction.bind(runner);
+  let userRunning = true;
+  runner.commitTransaction = () => {
+    // Deeper commits only release a savepoint.
+    const depth = (runner as unknown as { transactionDepth?: number }).transactionDepth;
+    if (userRunning && (depth ?? 1) <= 1) onCommit();
+    return commit();
+  };
+  try {
+    return await fn();
+  } finally {
+    userRunning = false;
+  }
 }
 
 interface transaction_completion {
@@ -212,7 +231,7 @@ class TypeOrmTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body) =>
+      attempt: (body, forbidRetry) =>
         this.dataSource.transaction(isolationLevel, async (entityManager: EntityManager) => {
           if (readOnly) {
             await entityManager.query('SET TRANSACTION READ ONLY');
@@ -220,7 +239,7 @@ class TypeOrmTransactionHandler implements DataSourceTransactionHandler {
 
           return await body(async () => {
             const result = await asyncLocalCtx.run({ entityManager, owner: this }, async () => {
-              return await func.call(target, ...args);
+              return await reportingUserCommit(entityManager, forbidRetry, () => func.call(target, ...args));
             });
 
             // save the output of read/write transactions

@@ -18,8 +18,10 @@ import {
 } from './error';
 import {
   advisoryLockKey,
-  pgConnectionLost,
-  retriablePostgresException,
+  isPgDatabaseError,
+  messageLooksLikeLostPgConnection,
+  messageLooksRetryable,
+  nodeErrnoLooksRetryable,
   retriableSQLState,
   unwrapErrors,
 } from './system_database';
@@ -382,7 +384,7 @@ export interface DataSourceTransactionOptions<Return> {
   attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>, forbidRetry: () => void) => Promise<Return>;
   /** The driver's own transient connection failures, checked against every error in the chain. */
   isDriverRetriable?: (error: unknown) => boolean;
-  /** Whether an error in the chain came from one of the driver's queries, so a network failure in it is the database's. */
+  /** Whether an error in the chain came from one of the driver's queries, so a network failure in it is the database's; one with a cause is judged by that cause alone. */
   isDriverQueryError?: (error: unknown) => boolean;
   /** The database error a driver hides outside the cause chain, if any. */
   unwrapDriverError?: (error: unknown) => unknown;
@@ -410,7 +412,7 @@ function transactionRetryKind<Return>(
     errors.some(
       (e) =>
         retriableSQLState(e) ||
-        pgConnectionLost(e) ||
+        lostConnectionMessage(e, options) ||
         isDriverRetriable(e, options) ||
         isDriverNetworkFailure(e, options),
     )
@@ -418,20 +420,48 @@ function transactionRetryKind<Return>(
     return 'connection';
   }
   // Generic network failures inside the user function may come from something other than this database.
-  if (phase !== 'body' && errors.some(retriablePostgresException)) return 'connection';
+  if (phase !== 'body' && errors.some((e) => retriableSQLState(e) || networkFailure(e, options))) return 'connection';
   return undefined;
 }
 
 function isConnectionRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
   const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
-  return errors.some((e) => retriablePostgresException(e) || isDriverRetriable(e, options));
+  return errors.some((e) => retriableSQLState(e) || networkFailure(e, options) || isDriverRetriable(e, options));
+}
+
+// Server errors and driver query wrappers can quote the failed statement and its parameters in their messages.
+function messageMayQuoteQuery<Return>(e: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  if (isPgDatabaseError(e)) return true;
+  return !!options.isDriverQueryError?.(e) && (e as { cause?: unknown }).cause !== undefined;
+}
+
+function lostConnectionMessage<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  for (const e of unwrapErrors(error)) {
+    if (e instanceof Error && !messageMayQuoteQuery(e, options) && messageLooksLikeLostPgConnection(e.message)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function networkFailure<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  for (const e of unwrapErrors(error)) {
+    if (e && typeof e === 'object' && nodeErrnoLooksRetryable(e)) return true;
+    if (messageMayQuoteQuery(e, options)) continue;
+    if (e instanceof Error) {
+      if ((e.stack && messageLooksRetryable(e.stack)) || (e.message && messageLooksRetryable(e.message))) return true;
+    } else if (messageLooksRetryable(String(e))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isDriverNetworkFailure<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
   const isQueryError = options.isDriverQueryError;
   if (!isQueryError) return false;
   for (const e of unwrapErrors(error)) {
-    if (isQueryError(e) && retriablePostgresException(e)) return true;
+    if (isQueryError(e) && (retriableSQLState(e) || networkFailure(e, options))) return true;
   }
   return false;
 }

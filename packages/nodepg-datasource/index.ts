@@ -167,16 +167,23 @@ class NodePostgresTransactionHandler implements DataSourceTransactionHandler {
     const accessMode = config?.readOnly === undefined ? '' : readOnly ? 'READ ONLY' : 'READ WRITE';
 
     const client = await this.#pool.connect();
+    let rollbackFailed = false;
     try {
       await client.query(/*sql*/ `BEGIN ${isolationLevel} ${accessMode}`);
       const result = await func(client);
       await client.query(/*sql*/ `COMMIT`);
       return result;
     } catch (error) {
-      await client.query(/*sql*/ `ROLLBACK`);
+      try {
+        await client.query(/*sql*/ `ROLLBACK`);
+      } catch (rollbackError) {
+        rollbackFailed = true;
+        throw rollbackError;
+      }
       throw error;
     } finally {
-      client.release();
+      // A client whose ROLLBACK failed may still be inside the transaction, so the pool must discard it.
+      client.release(rollbackFailed);
     }
   }
 

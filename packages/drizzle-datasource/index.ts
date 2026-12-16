@@ -86,7 +86,7 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     }
 
     try {
-      await db.transaction((tx) => migrateDataSourcePG(drizzleExecutor(tx), this.schemaName));
+      await this.#transaction((tx) => migrateDataSourcePG(drizzleExecutor(tx), this.schemaName));
     } catch (err) {
       throw new Error(
         `In initialization of 'DrizzleDataSource' ${this.name}: The '${this.schemaName}' transaction schema could not be migrated: ${(err as Error).message}. This should be added to your database migrations.
@@ -117,8 +117,25 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     return this.#connection.db;
   }
 
+  // drizzle neither releases a pooled client whose BEGIN failed nor discards one whose ROLLBACK failed.
+  async #transaction<T>(
+    func: (client: NodePgDatabase<{ [key: string]: object }>) => Promise<T>,
+    config?: PgTransactionConfig,
+  ): Promise<T> {
+    const poolClient = await this.#pool.connect();
+    let rollbackFailed = false;
+    try {
+      return await drizzle({ client: poolClient, schema: this.entities }).transaction(func, config);
+    } catch (error) {
+      rollbackFailed = error instanceof DrizzleQueryError && error.query.trim().toLowerCase() === 'rollback';
+      throw error;
+    } finally {
+      poolClient.release(rollbackFailed);
+    }
+  }
+
   async deleteCheckpoints(workflowID: string, startStep: number, beforeCommit?: () => Promise<void>): Promise<void> {
-    await this.#drizzle.transaction(async (client) => {
+    await this.#transaction(async (client) => {
       await client.execute(sql`
         DELETE FROM ${sql.identifier(this.schemaName)}.transaction_completion
         WHERE workflow_id = ${checkpointWorkflowID(workflowID)} AND function_num >= ${startStep}`);
@@ -200,37 +217,30 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: async (body) => {
-        // drizzle never releases a pooled client whose BEGIN failed, so each attempt holds and releases its own.
-        const poolClient = await this.#pool.connect();
-        try {
-          return await drizzle({ client: poolClient, schema: this.entities }).transaction(
-            (client) =>
-              body(async () => {
-                // execute user's transaction function
-                const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-                  return await func.call(target, ...args);
-                });
+      attempt: (body) =>
+        this.#transaction(
+          (client) =>
+            body(async () => {
+              // execute user's transaction function
+              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+                return await func.call(target, ...args);
+              });
 
-                // save the output of read/write transactions
-                if (saveResults) {
-                  await DrizzleTransactionHandler.#recordOutput(
-                    client,
-                    workflowID,
-                    stepID!,
-                    SuperJSON.stringify(result),
-                    this.schemaName,
-                  );
-                }
+              // save the output of read/write transactions
+              if (saveResults) {
+                await DrizzleTransactionHandler.#recordOutput(
+                  client,
+                  workflowID,
+                  stepID!,
+                  SuperJSON.stringify(result),
+                  this.schemaName,
+                );
+              }
 
-                return result;
-              }),
-            { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
-          );
-        } finally {
-          poolClient.release();
-        }
-      },
+              return result;
+            }),
+          { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
+        ),
       isDriverQueryError: (error) => error instanceof DrizzleQueryError,
     });
   }
