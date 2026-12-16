@@ -815,11 +815,11 @@ describe('dynamic-scheduler-tests', () => {
     replaceResults.count = 0;
     replaceResults.contexts = [];
 
-    // Create a daily schedule that won't fire
+    // Create a yearly schedule: a daily one fires when CI crosses midnight
     await DBOS.createSchedule({
       scheduleName: 'replace-test',
       workflowFn: regReplaceWf,
-      schedule: '0 0 * * *',
+      schedule: '0 0 1 1 *',
       context: { version: 'v1' },
     });
     await sleepms(3000);
