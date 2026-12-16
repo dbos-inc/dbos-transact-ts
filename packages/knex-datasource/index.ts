@@ -191,8 +191,10 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
       attempt: (body) =>
         this.#knexDB.transaction<Return>(
-          (client) =>
-            body(async () => {
+          (client) => {
+            // knex calls this even when BEGIN failed, so the user function must not run in an already-ended transaction.
+            if (client.isCompleted()) return Promise.reject(new Error('The transaction failed to begin'));
+            return body(async () => {
               // execute user's transaction function
               const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
                 return await func.call(target, ...args);
@@ -204,7 +206,8 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
               }
 
               return result;
-            }),
+            });
+          },
           { isolationLevel: config?.isolationLevel, readOnly: config?.readOnly },
         ),
       isDriverRetriable: isKnexAcquireTimeout,
