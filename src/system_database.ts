@@ -970,10 +970,18 @@ export function* unwrapErrors(e: unknown): Generator<unknown, void, void> {
   }
 }
 
+// Errors of a named prepared statement the connection no longer holds or can no longer run; see queryPrepared.
+const LOST_PREPARED_STATEMENT_CODES = new Set(['26000', '42P05', '0A000']);
+// Such errors once prepared statements were turned off, so a rerun goes unprepared.
+const unpreparedRetries = new WeakSet<object>();
+
 // "What could possibly go wrong?"
 export function retriablePostgresException(err: unknown): boolean {
   // Dig into AggregateErrors of various types
   for (const e of unwrapErrors(err)) {
+    if (typeof e === 'object' && e !== null && unpreparedRetries.has(e)) {
+      return true;
+    }
     const anyErr = e as AnyErr;
 
     // For Postgres errors, check the code
@@ -1088,11 +1096,14 @@ export interface SystemDatabaseOptions extends ShardedSystemDatabaseOptions {
   notificationCoalesceMs?: number;
   sharding?: boolean;
   suspendMode?: boolean;
+  // Whether hot-path statements run as named prepared statements; defaults to true.
+  preparedStatements?: boolean;
 }
 
 /** Build the system database these options describe. */
 export function createSystemDatabase(options: SystemDatabaseOptions): SystemDatabase {
   const sysdb = createBaseSystemDatabase(options);
+  sysdb.usePreparedStatements = options.preparedStatements ?? true;
   if (options.suspendMode) {
     const { Suspend } = enterprise.load(enterprise.SUSPEND.description);
     sysdb.suspend = new Suspend(sysdb);
@@ -1235,6 +1246,11 @@ export class SystemDatabase {
   // Connections a retention round holds right now. destroy() cuts them, since closing the
   // pool would otherwise wait on the lock session and on any statement in flight.
   readonly retentionClients: Set<PoolClient> = new Set();
+
+  // Whether per-workflow hot-path statements run as named prepared statements; off after one is lost.
+  usePreparedStatements: boolean = true;
+  // Statement names by text: one text per name, as node-pg refuses a name reused for another text.
+  readonly #preparedNames: Map<string, string> = new Map();
 
   constructor(
     readonly systemDatabaseUrl: string,
@@ -2321,7 +2337,8 @@ export class SystemDatabase {
          RETURNING 1
        )`
       : '';
-    const { rows } = await this.pool.query<{ count: string }>(
+    const { rows } = await this.queryPrepared<{ count: string }>(
+      this.pool,
       `WITH updated AS (
          UPDATE "${this.schemaName}".workflow_status
          SET status = $1,
@@ -2421,6 +2438,7 @@ export class SystemDatabase {
         // As in #recordWorkflowOutcome: the owner check alone implies PENDING.
         where: { ownerXid },
         throwOnFailure: false,
+        prepared: true,
       });
       if (rowCount === 0) {
         // The outcome was not ours to write, so leave no orphan payload.
@@ -2433,7 +2451,8 @@ export class SystemDatabase {
         error: outcome.error ?? null,
       };
       const columns = Object.keys(values);
-      await client.query(
+      await this.queryPrepared(
+        client,
         `INSERT INTO "${this.schemaName}".workflow_output (${columns.join(', ')})
          VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')})
          ON CONFLICT (${this.keyConflict('workflow_uuid')}) DO UPDATE SET output = EXCLUDED.output, error = EXCLUDED.error`,
@@ -6758,7 +6777,8 @@ export class SystemDatabase {
     };
     const inputColumns = Object.keys(inputValues);
     try {
-      const { rows } = await client.query<InsertWorkflowResult>(
+      const { rows } = await this.queryPrepared<InsertWorkflowResult>(
+        client,
         `INSERT INTO "${this.schemaName}".workflow_status (${columns.join(', ')})
         VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')})
         ON CONFLICT (${this.keyConflict('workflow_uuid')})
@@ -6771,7 +6791,8 @@ export class SystemDatabase {
         throw new Error(`Attempt to insert workflow ${initStatus.workflowUUID} failed`);
       }
       // Two statements, not a data-modifying CTE: at scale the CTE costs more than the round trip it saves.
-      await client.query(
+      await this.queryPrepared(
+        client,
         `INSERT INTO "${this.schemaName}".workflow_input (${inputColumns.join(', ')})
          VALUES (${inputColumns.map((_, i) => `$${i + 1}`).join(', ')})
          ON CONFLICT (${this.keyConflict('workflow_uuid')}) DO NOTHING`,
@@ -6827,6 +6848,8 @@ export class SystemDatabase {
         ownerXid?: string;
       };
       throwOnFailure?: boolean;
+      // Run as a named prepared statement (see queryPrepared), for a caller on the hot path.
+      prepared?: boolean;
     } = {},
   ): Promise<number> {
     // Use SQL now() so updated_at and completed_at (when set together) are
@@ -6893,10 +6916,10 @@ export class SystemDatabase {
       whereClause += ` AND owner_xid=$${param}`;
     }
 
-    const result = await client.query<workflow_status>(
-      `UPDATE "${this.schemaName}".workflow_status ${setClause} ${whereClause}`,
-      args,
-    );
+    const sql = `UPDATE "${this.schemaName}".workflow_status ${setClause} ${whereClause}`;
+    const result = options.prepared
+      ? await this.queryPrepared<workflow_status>(client, sql, args)
+      : await client.query<workflow_status>(sql, args);
 
     const throwOnFailure = options.throwOnFailure ?? true;
     if (throwOnFailure && result.rowCount !== 1) {
@@ -6955,7 +6978,8 @@ export class SystemDatabase {
          FOR NO KEY UPDATE`;
     }
     try {
-      const out = await client.query<operation_outputs>(
+      const out = await this.queryPrepared<operation_outputs>(
+        client,
         `INSERT INTO "${this.schemaName}".operation_outputs
          (${columns.join(', ')}, retention_timestamp)
          ${source}
@@ -6981,6 +7005,42 @@ export class SystemDatabase {
         throw new DBOSStepNondeterminismError(workflowID, functionID);
       }
       throw error;
+    }
+  }
+
+  /**
+   * Run a statement every workflow or step runs, as a named prepared statement so the server parses and plans it
+   * once per connection. If a connection loses one (as behind a pooler that does not keep them), prepared
+   * statements are turned off and the error is made retriable, so the operation reruns unprepared.
+   */
+  async queryPrepared<T extends QueryResultRow>(
+    client: ClientBase | Pool,
+    text: string,
+    values: unknown[],
+  ): Promise<QueryResult<T>> {
+    if (!this.usePreparedStatements) {
+      return await client.query<T>(text, values);
+    }
+    let name = this.#preparedNames.get(text);
+    if (name === undefined) {
+      name = `dbos_${createHash('sha256').update(text).digest('hex').slice(0, 16)}`;
+      this.#preparedNames.set(text, name);
+    }
+    try {
+      return await client.query<T>({ name, text, values });
+    } catch (e) {
+      if (isPgDatabaseError(e) && LOST_PREPARED_STATEMENT_CODES.has(e.code ?? '')) {
+        if (this.usePreparedStatements) {
+          this.usePreparedStatements = false;
+          this.logger.warn(
+            `The system database lost a prepared statement (${e.code}: ${e.message}), as a connection pooler ` +
+              'that does not keep prepared statements would; running statements unprepared from now on. ' +
+              'Set systemDatabasePreparedStatements to false to skip this.',
+          );
+        }
+        unpreparedRetries.add(e);
+      }
+      throw e;
     }
   }
 
@@ -7030,9 +7090,10 @@ export class SystemDatabase {
     const childKey = this.keyColumn('oo', 'child_shard_key');
     const params: unknown[] = [functionID];
     // The status and the recorded step in one statement; LEFT JOIN so the status comes back even when the step is not recorded.
-    const { rows } = await client.query<
+    const { rows } = await this.queryPrepared<
       Omit<operation_outputs, 'function_name'> & ShardKeyColumns & { status: string; function_name: string | null }
     >(
+      client,
       `SELECT ws.status, oo.output, oo.error, oo.child_workflow_id, oo.function_name, oo.serialization${childKey !== undefined ? `, ${childKey}` : ''}
        FROM "${this.schemaName}".workflow_status ws
        LEFT OUTER JOIN "${this.schemaName}".operation_outputs oo
