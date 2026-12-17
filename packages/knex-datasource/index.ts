@@ -48,6 +48,12 @@ function isKnexAcquireTimeout(error: unknown): boolean {
   );
 }
 
+// A query timeout keeps the code of a failed cancel, and retrying would rerun the query the timeout bounded.
+function isKnexQueryTimeout(error: unknown): boolean {
+  if (!(error instanceof Error) || typeof (error as { timeout?: unknown }).timeout !== 'number') return false;
+  return /^(Defined query timeout|After query timeout) of \d+ms exceeded/.test(error.message);
+}
+
 // knex commits the transaction as soon as user code calls commit, while that code may still be running.
 function reportUserCommit(client: Knex.Transaction, onCommit: () => void): Knex.Transaction {
   return new Proxy(client, {
@@ -231,6 +237,7 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
           { isolationLevel: config?.isolationLevel, readOnly: config?.readOnly },
         ),
       isDriverRetriable: isKnexAcquireTimeout,
+      isDriverNonRetriable: isKnexQueryTimeout,
     });
   }
 }

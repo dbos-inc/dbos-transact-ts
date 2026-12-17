@@ -392,6 +392,8 @@ export interface DataSourceTransactionOptions<Return> {
   attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>, forbidRetry: () => void) => Promise<Return>;
   /** The driver's own transient connection failures, checked against every error in the chain. */
   isDriverRetriable?: (error: unknown) => boolean;
+  /** The driver's errors that must never be retried whatever they carry, checked against every error in the chain. */
+  isDriverNonRetriable?: (error: unknown) => boolean;
   /** Whether an error in the chain came from one of the driver's queries, so a network failure in it is the database's; one with a cause is judged by that cause alone. */
   isDriverQueryError?: (error: unknown) => boolean;
   /** The database error a driver hides outside the cause chain, if any. */
@@ -411,6 +413,7 @@ function transactionRetryKind<Return>(
   functionRunning: boolean,
   options: DataSourceTransactionOptions<Return>,
 ): RetryKind | undefined {
+  if (isDriverNonRetriable(error, options)) return undefined;
   const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
   if (errors.some(isPGRetriableTransactionError)) return 'serialization';
   // A commit cut off without a recorded outcome may have landed, so running the transaction again could apply it twice.
@@ -433,6 +436,7 @@ function transactionRetryKind<Return>(
 }
 
 function isConnectionRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  if (isDriverNonRetriable(error, options)) return false;
   const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
   return errors.some((e) => retriableSQLState(e) || networkFailure(e, options) || isDriverRetriable(e, options));
 }
@@ -470,6 +474,15 @@ function isDriverNetworkFailure<Return>(error: unknown, options: DataSourceTrans
   if (!isQueryError) return false;
   for (const e of unwrapErrors(error)) {
     if (isQueryError(e) && (retriableSQLState(e) || networkFailure(e, options))) return true;
+  }
+  return false;
+}
+
+function isDriverNonRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  const isNonRetriable = options.isDriverNonRetriable;
+  if (!isNonRetriable) return false;
+  for (const e of unwrapErrors(error)) {
+    if (isNonRetriable(e)) return true;
   }
   return false;
 }
