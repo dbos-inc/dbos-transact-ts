@@ -149,6 +149,9 @@ export async function runTransaction<T>(
   const ds = getTransactionalDataSource(options.dsName);
 
   if (!DBOS.isWithinWorkflow()) {
+    if (DBOS.isInTransaction()) {
+      throw new DBOSInvalidWorkflowTransitionError(`Invalid call to \`${funcName}\` inside a \`transaction\``);
+    }
     return await runWithDataSourceContext(0, async () => {
       return await ds.invokeTransactionFunction(options.config ?? {}, undefined, callback);
     });
@@ -223,6 +226,11 @@ export function registerTransaction<This, Args extends unknown[], Return, Config
     const callFunc = reg.registeredFunction ?? reg.origFunction;
 
     if (!DBOS.isWithinWorkflow()) {
+      if (DBOS.isInTransaction()) {
+        throw new DBOSInvalidWorkflowTransitionError(
+          'Invalid call to a `transaction` function from within a `transaction`',
+        );
+      }
       return await runWithDataSourceContext(0, async () => {
         return await ds.invokeTransactionFunction(config, this, callFunc, ...rawArgs);
       });
@@ -475,21 +483,9 @@ function isDriverRetriable<Return>(error: unknown, options: DataSourceTransactio
   return false;
 }
 
-// Connection failures a nested transaction passed up, which its callers must not retry either.
-const nestedConnectionFailures = new WeakSet<object>();
-
-function isNestedConnectionFailure(error: unknown): boolean {
-  for (const e of unwrapErrors(error)) {
-    if (e && typeof e === 'object' && nestedConnectionFailures.has(e)) return true;
-  }
-  return false;
-}
-
 /** Run a data source transaction, retrying transient failures instead of recording them as the step's outcome. */
 export async function runDataSourceTransaction<Return>(options: DataSourceTransactionOptions<Return>): Promise<Return> {
   const { workflowID, stepID, saveResults } = options;
-  // A nested transaction may be waiting on a connection its caller holds, so retrying it could wait forever.
-  const nested = getCurrentContextStore()?.inNestedTx === true;
 
   let serializationWaitMS = 1;
   const serializationBackoffFactor = 1.5;
@@ -579,13 +575,9 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       // The new owner wins; recording an error here would replay it as this step's outcome.
       if (error instanceof DBOSWorkflowConflictError) throw error;
 
-      let retryKind = progress.retryForbidden
+      const retryKind = progress.retryForbidden
         ? undefined
         : transactionRetryKind(error, progress.phase, progress.functionRunning, options);
-      if (retryKind === 'connection' && (nested || isNestedConnectionFailure(error))) {
-        if (nested && error && typeof error === 'object') nestedConnectionFailures.add(error);
-        retryKind = undefined;
-      }
       if (retryKind !== undefined) {
         await waitToRetry(retryKind, error);
         continue;
