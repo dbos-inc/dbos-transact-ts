@@ -40,6 +40,10 @@ function isPrismaConnectionError(error: unknown): boolean {
   return code === 'P2028' && typeof message === 'string' && message.includes('Unable to start a transaction');
 }
 
+function isPrismaTransactionExpired(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'P2028' && !isPrismaConnectionError(error);
+}
+
 type PrismaLike = {
   $connect: () => Promise<void>;
   $disconnect: () => Promise<void>;
@@ -79,8 +83,8 @@ function prismaExecutor(prisma: PrismaLike): DataSourceSQLExecutor {
   };
 }
 
-// Waiting on a concurrent migrator's lock can outlast Prisma's default interactive-transaction timeout.
-const MIGRATION_TRANSACTION_OPTIONS = { maxWait: 60_000, timeout: 60_000 };
+// Waiting on a concurrent migrator's lock or on the system database can outlast Prisma's default interactive-transaction timeout.
+const LONG_TRANSACTION_OPTIONS = { maxWait: 60_000, timeout: 60_000 };
 
 class PrismaTransactionHandler implements DataSourceTransactionHandler {
   readonly schemaName: string;
@@ -117,7 +121,7 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
     try {
       await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
         (tx) => migrateDataSourcePG(prismaExecutor(tx), this.schemaName),
-        MIGRATION_TRANSACTION_OPTIONS,
+        LONG_TRANSACTION_OPTIONS,
       );
     } catch (err) {
       throw new Error(
@@ -163,22 +167,30 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    // $executeRawUnsafe reports affected rows, so DO NOTHING yields 0 when a duplicate won.
-    await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(async (client) => {
-      const inserted = await client.$executeRawUnsafe(
-        `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (workflow_id, function_num) DO NOTHING`,
-        checkpointWorkflowID(workflowID),
-        stepID,
-        error,
-      );
-      if (inserted === 0) {
-        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+    while (true) {
+      try {
+        // $executeRawUnsafe reports affected rows, so DO NOTHING yields 0 when a duplicate won.
+        await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(async (client) => {
+          const inserted = await client.$executeRawUnsafe(
+            `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (workflow_id, function_num) DO NOTHING`,
+            checkpointWorkflowID(workflowID),
+            stepID,
+            error,
+          );
+          if (inserted === 0) {
+            throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+          }
+          // Holding this step's row, so a later owner's insert waits on our commit.
+          await assertStillOwnsWorkflow(workflowID);
+        }, LONG_TRANSACTION_OPTIONS);
+        return;
+      } catch (e) {
+        // The ownership check retries through a system database outage, which can outlast any timeout; recording again is safe.
+        if (!isPrismaTransactionExpired(e)) throw e;
       }
-      // Holding this step's row, so a later owner's insert waits on our commit.
-      await assertStillOwnsWorkflow(workflowID);
-    });
+    }
   }
 
   static async #recordOutput(
@@ -286,7 +298,7 @@ export class PrismaDataSource<PrismaClient> implements DBOSDataSource<Transactio
   ) {
     await (prisma as unknown as PrismaLikeTx).$transaction(
       (tx) => initializeDataSourceSchemaPG(prismaExecutor(tx), schemaName, options.applicationRole),
-      MIGRATION_TRANSACTION_OPTIONS,
+      LONG_TRANSACTION_OPTIONS,
     );
   }
 

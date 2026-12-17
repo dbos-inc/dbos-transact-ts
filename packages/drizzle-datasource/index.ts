@@ -117,20 +117,21 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     return this.#connection.db;
   }
 
-  // drizzle neither releases a pooled client whose BEGIN failed nor discards one whose ROLLBACK failed.
+  // drizzle neither releases a pooled client whose BEGIN failed nor discards one that may still be in a transaction.
   async #transaction<T>(
     func: (client: NodePgDatabase<{ [key: string]: object }>) => Promise<T>,
     config?: PgTransactionConfig,
   ): Promise<T> {
     const poolClient = await this.#pool.connect();
-    let rollbackFailed = false;
+    let inTransaction = false;
     try {
       return await drizzle({ client: poolClient, schema: this.entities }).transaction(func, config);
     } catch (error) {
-      rollbackFailed = error instanceof DrizzleQueryError && error.query.trim().toLowerCase() === 'rollback';
+      // A timed-out BEGIN can still open a transaction, and a failed ROLLBACK can leave one open.
+      inTransaction = error instanceof DrizzleQueryError && /^(begin\b|rollback$)/i.test(error.query.trim());
       throw error;
     } finally {
-      poolClient.release(rollbackFailed);
+      poolClient.release(inTransaction);
     }
   }
 
