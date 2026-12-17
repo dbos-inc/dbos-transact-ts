@@ -26,6 +26,15 @@ function connectionRefused(): Error {
   return Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' });
 }
 
+/** A pool.query call's text and parameters, whether passed apart or as one prepared statement's config. */
+function statementOf([config, params]: unknown[]): [unknown, unknown[] | undefined] {
+  if (typeof config === 'object' && config !== null && 'text' in config) {
+    const c = config as { text: unknown; values?: unknown[] };
+    return [c.text, c.values];
+  }
+  return [config, Array.isArray(params) ? params : undefined];
+}
+
 /**
  * Make status reads of matching workflows fail as if the database refused connections, beneath dbRetry.
  * Injected at the system pool, not a SystemDatabase method: getWorkflowStatus reads through a private
@@ -37,7 +46,7 @@ function failStatusReads(matches: (workflowID: string) => boolean) {
   const pool = DBOSExecutor.globalInstance!.systemDatabase.pool as unknown as { query: Query };
   const original = pool.query;
   const spy = jest.spyOn(pool, 'query').mockImplementation(async function (this: unknown, ...args: unknown[]) {
-    const [text, params] = args;
+    const [text, params] = statementOf(args);
     // A status read lists its IDs either inline or as one array parameter, as a batch read by known IDs does.
     const isStatusRead = typeof text === 'string' && /workflow_status\.workflow_uuid (IN \(|= ANY\()/.test(text);
     const ids: unknown[] = Array.isArray(params) ? params.flat() : [];
@@ -97,14 +106,15 @@ function failOutputWrites(workflowID: string) {
   // The outcome's one-statement write, which every backend but Citus takes.
   const pool = DBOSExecutor.globalInstance!.systemDatabase.pool;
   const query = pool.query.bind(pool) as (text: unknown, values?: unknown[]) => Promise<unknown>;
-  const poolSpy = jest.spyOn(pool, 'query').mockImplementation(async (text: unknown, values?: unknown[]) => {
+  const poolSpy = jest.spyOn(pool, 'query').mockImplementation(async (config: unknown, params?: unknown[]) => {
+    const [text, values] = statementOf([config, params]);
     const outcome = typeof text === 'string' && text.includes('WITH updated AS');
     if (state.failing && outcome && values?.[0] === StatusString.SUCCESS && values.includes(workflowID)) {
       state.attempts++;
       failed.set();
       throw connectionRefused();
     }
-    return query(text, values);
+    return query(config, params);
   });
   return { state, failed, spy, poolSpy };
 }

@@ -246,6 +246,7 @@ interface ClientDatabaseOptions {
   applicationName?: string;
   observabilityQueryTimeoutMs?: number;
   systemDatabaseIdleTransactionTimeoutMs?: number;
+  systemDatabasePreparedStatements?: boolean;
   sharding?: boolean;
   externalStores?: ExternalStore[];
   workflowArchive?: WorkflowArchive;
@@ -268,6 +269,7 @@ interface ClientConductorOptions {
   systemDatabasePollingConcurrency?: undefined;
   observabilityQueryTimeoutMs?: undefined;
   systemDatabaseIdleTransactionTimeoutMs?: undefined;
+  systemDatabasePreparedStatements?: undefined;
   sharding?: undefined;
   externalStores?: undefined;
   workflowArchive?: undefined;
@@ -321,6 +323,7 @@ export class DBOSClient {
    * @param applicationName - The application this client acts on behalf of. Always set this when several applications share this system database, so workflows, schedules, and queues created by this client are owned by that application.
    * @param observabilityQueryTimeoutMs - An optional statement timeout, in milliseconds, for read-only observability queries against the system database. Defaults to 30000. Set to 0 or less to disable the cap.
    * @param systemDatabaseIdleTransactionTimeoutMs - An optional PostgreSQL `idle_in_transaction_session_timeout`, in milliseconds, for connections of the system database pool the client creates. Defaults to 60000. Set to 0 or less to leave the server's setting in place. Not applied to a custom `systemDatabasePool`.
+   * @param systemDatabasePreparedStatements - Whether the client's frequent system database statements, such as enqueue inserts, status and result reads, and stream reads, are named prepared statements, parsed and planned once per connection. Defaults to true. Set to false behind a connection pooler that does not support prepared statements.
    * @param sharding - Whether the system database is sharded (requires @dbos-inc/dbos-enterprise). Defaults to false.
    * @param externalStores - The object stores for `storeExternalObject` and `loadExternalObject`, matching the application's. If there are multiple, `storeExternalObject` must specify one with `storeID`. Requires Transact Enterprise.
    * @param workflowArchive - The application's workflow archive, if it has one.
@@ -340,6 +343,7 @@ export class DBOSClient {
     applicationName,
     observabilityQueryTimeoutMs,
     systemDatabaseIdleTransactionTimeoutMs,
+    systemDatabasePreparedStatements,
     sharding,
     externalStores,
     workflowArchive,
@@ -405,6 +409,7 @@ export class DBOSClient {
       appName: applicationName,
       observabilityQueryTimeoutMs,
       idleTransactionTimeoutMs: systemDatabaseIdleTransactionTimeoutMs,
+      preparedStatements: systemDatabasePreparedStatements,
       sharding,
       connectionName: 'dbos_transact_client',
     });

@@ -257,6 +257,12 @@ export interface DBOSConfig {
    */
   systemDatabaseIdleTransactionTimeoutMs?: number;
   /**
+   * Whether the statements every workflow and step runs against the system database are named prepared
+   * statements, which the server parses and plans once per connection rather than on every call. Defaults to true.
+   * Set to false behind a connection pooler that does not support prepared statements.
+   */
+  systemDatabasePreparedStatements?: boolean;
+  /**
    * Whether to create and migrate the system database on launch. Defaults to true.
    *
    * Set to false for a process that must not alter the schema, such as one whose database
@@ -318,6 +324,7 @@ export type DBOSConfigInternal = {
   notificationCoalesceMs?: number;
   observabilityQueryTimeoutMs?: number;
   systemDatabaseIdleTransactionTimeoutMs?: number;
+  systemDatabasePreparedStatements: boolean;
   runMigrations: boolean;
   autoUpgrade: boolean;
   autoUpgradeIntervalMs?: number;
@@ -413,6 +420,7 @@ export class DBOSExecutor {
       appName: this.appName,
       observabilityQueryTimeoutMs: this.config.observabilityQueryTimeoutMs,
       idleTransactionTimeoutMs: this.config.systemDatabaseIdleTransactionTimeoutMs,
+      preparedStatements: this.config.systemDatabasePreparedStatements,
       sharding: this.config.sharding,
       suspendMode: this.config.suspendMode,
     });

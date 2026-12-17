@@ -19,6 +19,12 @@ import {
 } from '../src/system_database';
 import { GlobalLogger } from '../src/telemetry/logs';
 
+// A daily schedule in local time twelve hours from now, so it never fires on its own during a test.
+function dailyAwayFromNow(): string {
+  const at = new Date(Date.now() + 12 * 60 * 60 * 1000);
+  return `${at.getMinutes()} ${at.getHours()} * * *`;
+}
+
 describe('dynamic-scheduler-tests', () => {
   let config: DBOSConfig;
 
@@ -815,11 +821,11 @@ describe('dynamic-scheduler-tests', () => {
     replaceResults.count = 0;
     replaceResults.contexts = [];
 
-    // Create a yearly schedule: a daily one fires when CI crosses midnight
+    // A daily schedule that won't fire on its own during the test
     await DBOS.createSchedule({
       scheduleName: 'replace-test',
       workflowFn: regReplaceWf,
-      schedule: '0 0 1 1 *',
+      schedule: dailyAwayFromNow(),
       context: { version: 'v1' },
     });
     await sleepms(3000);
@@ -880,7 +886,7 @@ describe('dynamic-scheduler-tests', () => {
     await DBOS.createSchedule({
       scheduleName: 'long-test',
       workflowFn: regLongWf,
-      schedule: '0 0 * * *',
+      schedule: dailyAwayFromNow(),
     });
 
     await sleepms(3000);
@@ -1052,11 +1058,11 @@ describe('dynamic-scheduler-tests', () => {
     triggerResults.dates = [];
     triggerResults.contexts = [];
 
-    // Create a daily schedule (won't fire on its own during test)
+    // A daily schedule that won't fire on its own during the test
     await DBOS.createSchedule({
       scheduleName: 'trigger-test',
       workflowFn: regTriggerWf,
-      schedule: '0 0 * * *',
+      schedule: dailyAwayFromNow(),
       context: { source: 'trigger' },
     });
 
@@ -1107,7 +1113,7 @@ describe('dynamic-scheduler-tests', () => {
       await DBOS.createSchedule({
         scheduleName: name,
         workflowFn: regScheduledWf,
-        schedule: '0 0 * * *', // daily, won't fire on its own during the test
+        schedule: dailyAwayFromNow(),
       });
     }
 
@@ -1290,8 +1296,15 @@ describe('dynamic-scheduler-tests', () => {
       await h.getResult();
     }
 
+    // Only the backfilled runs: a live fire at a real midnight before the pause lands outside the window.
+    const backfilled = (dates: Date[]) =>
+      dates
+        .map((d) => d.getTime())
+        .filter((t) => t >= start.getTime() && t <= end.getTime())
+        .sort((a, b) => a - b);
+
     // UTC schedule: midnight UTC on Jan 1 and Jan 2
-    const utcTimes = backfillTzUtcResults.dates.map((d) => d.getTime()).sort((a, b) => a - b);
+    const utcTimes = backfilled(backfillTzUtcResults.dates);
     expect(utcTimes.length).toBe(2);
     const utc0 = new Date(utcTimes[0]);
     const utc1 = new Date(utcTimes[1]);
@@ -1301,7 +1314,7 @@ describe('dynamic-scheduler-tests', () => {
     expect(utc1.getUTCHours()).toBe(0);
 
     // NY schedule: midnight Eastern = 05:00 UTC (winter), so Jan 1 05:00 UTC and Jan 2 05:00 UTC
-    const nyTimes = backfillTzNyResults.dates.map((d) => d.getTime()).sort((a, b) => a - b);
+    const nyTimes = backfilled(backfillTzNyResults.dates);
     expect(nyTimes.length).toBe(2);
     const ny0 = new Date(nyTimes[0]);
     const ny1 = new Date(nyTimes[1]);
@@ -1615,7 +1628,7 @@ describe('dynamic-scheduler-tests', () => {
       await client.createSchedule({
         scheduleName: 'client-trigger',
         workflowName: 'clientTriggerWorkflow',
-        schedule: '0 0 * * *',
+        schedule: dailyAwayFromNow(),
         context: { source: 'client-trigger' },
       });
 

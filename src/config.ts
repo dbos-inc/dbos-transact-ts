@@ -205,6 +205,7 @@ export function translateDbosConfig(options: Partial<DBOSConfig>): DBOSConfigInt
     notificationCoalesceMs: options.notificationCoalesceMs,
     observabilityQueryTimeoutMs: options.observabilityQueryTimeoutMs,
     systemDatabaseIdleTransactionTimeoutMs: options.systemDatabaseIdleTransactionTimeoutMs,
+    systemDatabasePreparedStatements: options.systemDatabasePreparedStatements ?? true,
     runMigrations: options.runMigrations ?? true,
     autoUpgrade: options.autoUpgrade === true,
     autoUpgradeIntervalMs: options.autoUpgradeIntervalMs,

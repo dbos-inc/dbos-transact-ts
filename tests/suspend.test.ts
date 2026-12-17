@@ -344,11 +344,16 @@ describe('suspend-refused', () => {
     // A PostgreSQL planner check.
     if (new URL(config.systemDatabaseUrl!).port === '26257') return;
     const pool = (DBOSExecutor.globalInstance!.systemDatabase as unknown as { pool: Pool }).pool;
-    const query = pool.query.bind(pool) as (text: string, params: unknown[]) => Promise<unknown>;
+    const query = pool.query.bind(pool) as (config: unknown, params?: unknown[]) => Promise<unknown>;
     const captured: { text: string; params: unknown[] }[] = [];
-    const spy = jest.spyOn(pool, 'query').mockImplementation((text: string, params: unknown[]) => {
-      if (typeof text === 'string' && text.includes('woken AS')) captured.push({ text, params });
-      return query(text, params);
+    const spy = jest.spyOn(pool, 'query').mockImplementation((config: unknown, params?: unknown[]) => {
+      // The outcome write runs as a prepared statement, which arrives as one { name, text, values } config.
+      const { text, values } =
+        typeof config === 'string'
+          ? { text: config, values: params }
+          : (config as { text: string; values?: unknown[] });
+      if (text.includes('woken AS')) captured.push({ text, params: values ?? [] });
+      return query(config, params);
     });
     const db = new Client({ connectionString: config.systemDatabaseUrl });
     await db.connect();
