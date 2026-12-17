@@ -19,6 +19,12 @@ import {
 } from '../src/system_database';
 import { GlobalLogger } from '../src/telemetry/logs';
 
+// A daily schedule in local time twelve hours from now, so it never fires on its own during a test.
+function dailyAwayFromNow(): string {
+  const at = new Date(Date.now() + 12 * 60 * 60 * 1000);
+  return `${at.getMinutes()} ${at.getHours()} * * *`;
+}
+
 describe('dynamic-scheduler-tests', () => {
   let config: DBOSConfig;
 
@@ -1052,11 +1058,11 @@ describe('dynamic-scheduler-tests', () => {
     triggerResults.dates = [];
     triggerResults.contexts = [];
 
-    // Create a daily schedule (won't fire on its own during test)
+    // A daily schedule that won't fire on its own during the test
     await DBOS.createSchedule({
       scheduleName: 'trigger-test',
       workflowFn: regTriggerWf,
-      schedule: '0 0 * * *',
+      schedule: dailyAwayFromNow(),
       context: { source: 'trigger' },
     });
 
@@ -1107,7 +1113,7 @@ describe('dynamic-scheduler-tests', () => {
       await DBOS.createSchedule({
         scheduleName: name,
         workflowFn: regScheduledWf,
-        schedule: '0 0 * * *', // daily, won't fire on its own during the test
+        schedule: dailyAwayFromNow(),
       });
     }
 
@@ -1615,7 +1621,7 @@ describe('dynamic-scheduler-tests', () => {
       await client.createSchedule({
         scheduleName: 'client-trigger',
         workflowName: 'clientTriggerWorkflow',
-        schedule: '0 0 * * *',
+        schedule: dailyAwayFromNow(),
         context: { source: 'client-trigger' },
       });
 
