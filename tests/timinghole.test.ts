@@ -13,8 +13,9 @@ import {
   setWfAndChildrenToPending,
 } from './helpers';
 import { randomUUID } from 'node:crypto';
-import { Client, PoolClient } from 'pg';
+import { Client } from 'pg';
 import { DBOSStepNondeterminismError, DBOSWorkflowCancelledError } from '../src/error';
+import { runWithTopContext } from '../src/context';
 
 class Handoff {
   static release = new Event();
@@ -725,15 +726,26 @@ describe('run-workflow-once-tests', () => {
     // execution recording different things, so the second write is nondeterminism.
     Handoff.reset();
     const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
-    const handle = await DBOS.startWorkflow(Handoff).childWorkflow();
-    await expect(handle.getResult()).resolves.toBe('child');
-    const workflowID = handle.workflowID;
-    const now = Date.now();
-    await sysdb.recordOperationResult(workflowID, 10, 'child.wf', true, now, now, { childWorkflowID: randomUUID() });
-    // A far-future completion time, so it cannot equal the child row's.
-    await expect(
-      sysdb.recordOperationResult(workflowID, 10, 'a.step', true, now, now + 3_600_000, { output: '1' }),
-    ).rejects.toThrow(DBOSStepNondeterminismError);
+    const workflowID = randomUUID();
+    const handle = await DBOS.startWorkflow(Handoff, { workflowID }).cancelledWorkflow();
+    try {
+      await retryUntilSuccess(() => expect(Handoff.blockedCalls).toBe(1));
+      // Written as the running execution, which still owns the workflow.
+      const ownerXid = (await sysdb.getWorkflowOwner(workflowID))!;
+      const now = Date.now();
+      await runWithTopContext({ workflowId: workflowID, ownerXid }, async () => {
+        await sysdb.recordOperationResult(workflowID, 10, 'child.wf', true, now, now, {
+          childWorkflowID: randomUUID(),
+        });
+        // A far-future completion time, so it cannot equal the child row's.
+        await expect(
+          sysdb.recordOperationResult(workflowID, 10, 'a.step', true, now, now + 3_600_000, { output: '1' }),
+        ).rejects.toThrow(DBOSStepNondeterminismError);
+      });
+    } finally {
+      Handoff.release.set();
+    }
+    await expect(handle.getResult()).resolves.toBe('blocked');
   });
 
   test('child-init-is-atomic-with-the-parent-step', async () => {
@@ -766,59 +778,6 @@ describe('run-workflow-once-tests', () => {
     const steps = await DBOS.listWorkflowSteps(parent.workflowID);
     expect(steps).toHaveLength(1);
     expect(steps![0].childWorkflowID).toBe(childID);
-  });
-
-  test('owner-check-blocks-a-hand-off-until-commit', async () => {
-    // A hand-off waits for an open ownership check's transaction, so it cannot land before the write.
-    Handoff.reset();
-    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
-    const workflowID = randomUUID();
-    const checkHeld = new Event();
-    const releaseCheck = new Event();
-    const pool = sysdb.pool;
-    const realConnect = pool.connect.bind(pool) as (cb?: unknown) => Promise<PoolClient>;
-    // Hold the step's checkpoint transaction open right after its ownership check returns.
-    const spy = jest.spyOn(pool, 'connect').mockImplementation(((cb?: unknown) => {
-      if (cb !== undefined) return realConnect(cb); // pool.query checks out through the callback form
-      return realConnect().then((client) => {
-        const realQuery = client.query.bind(client) as (text: unknown, values?: unknown[]) => Promise<unknown>;
-        const realRelease = client.release.bind(client);
-        client.query = (async (text: unknown, values?: unknown[]) => {
-          const result = await realQuery(text, values);
-          if (typeof text === 'string' && text.startsWith('SELECT owner_xid') && values?.includes(workflowID)) {
-            checkHeld.set();
-            await releaseCheck.wait();
-          }
-          return result;
-        }) as never;
-        client.release = (err?: Error | boolean) => {
-          client.query = realQuery as never;
-          client.release = realRelease;
-          realRelease(err);
-        };
-        return client;
-      });
-    }) as never);
-    try {
-      const handle = await DBOS.startWorkflow(Handoff, { workflowID }).checkpointWorkflow();
-      await checkHeld.wait();
-      let handedOff = false;
-      const cancel = DBOS.cancelWorkflow(workflowID).then(() => {
-        handedOff = true;
-      });
-      await sleepms(500);
-      // Negative check: the hand-off must still be waiting on the open check.
-      expect(handedOff).toBe(false);
-      releaseCheck.set();
-      await cancel;
-      expect(await sysdb.getWorkflowOwner(workflowID)).toBeNull();
-      // The step landed before the hand-off; the outcome write after it was refused.
-      await expect(handle.getResult()).rejects.toThrow(DBOSWorkflowCancelledError);
-      expect(await DBOS.listWorkflowSteps(workflowID)).toHaveLength(1);
-    } finally {
-      releaseCheck.set();
-      spy.mockRestore();
-    }
   });
 
   test('running-entries-release-their-own-bucket', () => {

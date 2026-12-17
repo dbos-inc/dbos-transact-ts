@@ -42,7 +42,6 @@ export type {
   workflow_status,
 } from '../schemas/system_db_schema';
 import {
-  globalParams,
   cancellableSleep,
   dbRetryConfig,
   INTERNAL_QUEUE_NAME,
@@ -52,7 +51,7 @@ import {
   sleepms,
 } from './utils';
 import { GlobalLogger } from './telemetry/logs';
-import { currentDbRetryAbortSignal, currentOwnerXid, getCurrentContextStore } from './context';
+import { currentDbRetryAbortSignal, currentOwnerXid, getCurrentContextStore, requireOwnerXid } from './context';
 import { QueueRateLimit, WorkflowQueue } from './wfqueue';
 import { AsyncResource } from 'async_hooks';
 import { createHash, randomUUID } from 'crypto';
@@ -1125,6 +1124,7 @@ function createBaseSystemDatabase(options: SystemDatabaseOptions): SystemDatabas
       appName: options.appName,
       observabilityQueryTimeoutMs: options.observabilityQueryTimeoutMs,
       idleTransactionTimeoutMs: options.idleTransactionTimeoutMs,
+      connectionName: options.connectionName,
     });
   }
   return new SystemDatabase(
@@ -1140,6 +1140,7 @@ function createBaseSystemDatabase(options: SystemDatabaseOptions): SystemDatabas
     options.appName,
     options.observabilityQueryTimeoutMs,
     options.idleTransactionTimeoutMs,
+    options.connectionName,
   );
 }
 
@@ -1259,6 +1260,8 @@ export class SystemDatabase {
     readonly appName?: string,
     observabilityQueryTimeoutMs: number = DEFAULT_OBSERVABILITY_QUERY_TIMEOUT_MS,
     idleTransactionTimeoutMs: number = DEFAULT_IDLE_TRANSACTION_TIMEOUT_MS,
+    // One name for every process, so a pooling router need not reset it when a server connection changes hands.
+    connectionName: string = 'dbos_transact',
   ) {
     this.schemaName = schemaName;
     this.shouldUseDBNotifications = useListenNotify;
@@ -1282,7 +1285,7 @@ export class SystemDatabase {
       const systemPoolConfig: PoolConfig & { verify?: PoolVerify } = {
         ...getClientConfig(systemDatabaseUrl),
         // This sets the application_name column in pg_stat_activity
-        application_name: `dbos_transact_${globalParams.executorID}_${globalParams.appVersion}`,
+        application_name: connectionName,
         max: sysDbPoolSize,
       };
       if (timeoutMs !== undefined) {
@@ -2645,17 +2648,15 @@ export class SystemDatabase {
     await this.ownKey(workflowID, options.ownerKey, async () => {
       const client = await this.connect();
       try {
-        await this.inTransaction(client, () =>
-          this.recordOperationResultInternal(
-            client,
-            workflowID,
-            functionID,
-            functionName,
-            checkConflict,
-            startTimeEpochMs,
-            endTimeEpochMs,
-            { ...options, childValues },
-          ),
+        await this.recordOperationResultInternal(
+          client,
+          workflowID,
+          functionID,
+          functionName,
+          checkConflict,
+          startTimeEpochMs,
+          endTimeEpochMs,
+          { ...options, childValues },
         );
       } finally {
         client.release();
@@ -6932,10 +6933,7 @@ export class SystemDatabase {
       childValues?: Record<string, unknown>;
     } = {},
   ): Promise<void> {
-    const ownerXid = options.ownerChecked ? undefined : currentOwnerXid(workflowID);
-    if (ownerXid !== undefined) {
-      await this.checkOwner(client, workflowID, ownerXid);
-    }
+    const ownerXid = options.ownerChecked ? undefined : requireOwnerXid(workflowID);
     const values: Record<string, unknown> = {
       ...this.wfValues(workflowID),
       workflow_uuid: workflowID,
@@ -6952,16 +6950,33 @@ export class SystemDatabase {
       application_name: this.appName ?? null,
     };
     const columns = Object.keys(values);
+    const params: unknown[] = [];
+    const now = '(EXTRACT(EPOCH FROM now()) * 1000)::bigint';
+    let source: string;
+    if (ownerXid === undefined) {
+      source = `VALUES (${columns.map((c) => `$${params.push(values[c])}`).join(', ')}, ${now})`;
+    } else {
+      // Key columns come from the locked row, so a sharded database runs the whole write on that row's shard.
+      const fromRow = new Set([...Object.keys(this.wfValues(workflowID)), 'workflow_uuid']);
+      const row = columns.map((c) => (fromRow.has(c) ? `ws.${c}` : `$${params.push(values[c])}`));
+      // The locking read of the status row gates the insert, and its lock holds until the write commits.
+      source = `SELECT ${row.join(', ')}, ${now} FROM "${this.schemaName}".workflow_status ws
+         WHERE ${this.wf('ws', workflowID, params)} AND ws.owner_xid = $${params.push(ownerXid)}
+         FOR NO KEY UPDATE`;
+    }
     try {
       const out = await client.query<operation_outputs>(
         `INSERT INTO "${this.schemaName}".operation_outputs
          (${columns.join(', ')}, retention_timestamp)
-         VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')}, (EXTRACT(EPOCH FROM now()) * 1000)::bigint)
+         ${source}
          ON CONFLICT (${this.keyConflict('workflow_uuid', 'function_id')}) DO UPDATE
          SET completed_at_epoch_ms = operation_outputs.completed_at_epoch_ms
          RETURNING completed_at_epoch_ms;`,
-        Object.values(values),
+        params,
       );
+      if (ownerXid !== undefined && (out?.rowCount ?? 0) === 0) {
+        throw new DBOSWorkflowConflictError(workflowID);
+      }
       // A row already there with another completion time is this execution's own doing
       // (a retry carries the same time), so it is nondeterminism, not a duplicate.
       if (
@@ -7134,20 +7149,18 @@ export class SystemDatabase {
         }
         return JSON.parse(res.output!) as number;
       }
-      await this.inTransaction(client, () =>
-        this.recordOperationResultInternal(
-          client,
-          workflowID,
-          functionID,
-          DBOS_FUNCNAME_SLEEP,
-          false,
-          startTimeMs,
-          recordCompletionAtDeadline ? endTimeMs : startTimeMs,
-          {
-            output: DBOSPortableJSON.stringify(endTimeMs),
-            serialization: DBOSPortableJSON.name(),
-          },
-        ),
+      await this.recordOperationResultInternal(
+        client,
+        workflowID,
+        functionID,
+        DBOS_FUNCNAME_SLEEP,
+        false,
+        startTimeMs,
+        recordCompletionAtDeadline ? endTimeMs : startTimeMs,
+        {
+          output: DBOSPortableJSON.stringify(endTimeMs),
+          serialization: DBOSPortableJSON.name(),
+        },
       );
       return endTimeMs;
     } finally {
