@@ -164,17 +164,21 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
     // $executeRawUnsafe reports affected rows, so DO NOTHING yields 0 when a duplicate won.
-    const inserted = await this.#prismaDB.$executeRawUnsafe(
-      `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (workflow_id, function_num) DO NOTHING`,
-      checkpointWorkflowID(workflowID),
-      stepID,
-      error,
-    );
-    if (inserted === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
+    await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(async (client) => {
+      const inserted = await client.$executeRawUnsafe(
+        `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (workflow_id, function_num) DO NOTHING`,
+        checkpointWorkflowID(workflowID),
+        stepID,
+        error,
+      );
+      if (inserted === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   static async #recordOutput(

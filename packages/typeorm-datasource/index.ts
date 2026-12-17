@@ -195,16 +195,20 @@ class TypeOrmTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    const rows = await this.dataSource.query<{ workflow_id: string }[]>(
-      `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (workflow_id, function_num) DO NOTHING
-       RETURNING workflow_id`,
-      [checkpointWorkflowID(workflowID), stepID, error],
-    );
-    if (rows.length === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
+    await this.dataSource.transaction('READ COMMITTED', async (entityManager: EntityManager) => {
+      const rows = await entityManager.query<{ workflow_id: string }[]>(
+        `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (workflow_id, function_num) DO NOTHING
+         RETURNING workflow_id`,
+        [checkpointWorkflowID(workflowID), stepID, error],
+      );
+      if (rows.length === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   /* Required by base class */

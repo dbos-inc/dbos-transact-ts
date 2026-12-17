@@ -143,19 +143,23 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    const rows = await this.#knexDB<transaction_completion>('transaction_completion')
-      .withSchema('dbos')
-      .insert({
-        workflow_id: checkpointWorkflowID(workflowID),
-        function_num: stepID,
-        error,
-      })
-      .onConflict(['workflow_id', 'function_num'])
-      .ignore()
-      .returning('workflow_id');
-    if (rows.length === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
+    await this.#knexDB.transaction(async (client) => {
+      const rows = await client<transaction_completion>('transaction_completion')
+        .withSchema('dbos')
+        .insert({
+          workflow_id: checkpointWorkflowID(workflowID),
+          function_num: stepID,
+          error,
+        })
+        .onConflict(['workflow_id', 'function_num'])
+        .ignore()
+        .returning('workflow_id');
+      if (rows.length === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   static async #recordOutput(

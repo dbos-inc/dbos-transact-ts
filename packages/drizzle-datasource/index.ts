@@ -188,10 +188,14 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       VALUES (${checkpointWorkflowID(workflowID)}, ${stepID}, ${error})
       ON CONFLICT (workflow_id, function_num) DO NOTHING
       RETURNING workflow_id`;
-    const { rows } = await this.#drizzle.execute(statement);
-    if (rows.length === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
+    await this.#transaction(async (client) => {
+      const { rows } = await client.execute(statement);
+      if (rows.length === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   /* Invoke a transaction function, called by the framework */

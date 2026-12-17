@@ -171,20 +171,24 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    const inserted = await this.#kyselyDB
-      .insertInto('dbos.transaction_completion')
-      .values({
-        workflow_id: checkpointWorkflowID(workflowID),
-        function_num: stepID,
-        error,
-        output: null,
-      })
-      .onConflict((oc) => oc.columns(['workflow_id', 'function_num']).doNothing())
-      .returning('workflow_id')
-      .executeTakeFirst();
-    if (inserted === undefined) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
+    await this.#kyselyDB.transaction().execute(async (client) => {
+      const inserted = await client
+        .insertInto('dbos.transaction_completion')
+        .values({
+          workflow_id: checkpointWorkflowID(workflowID),
+          function_num: stepID,
+          error,
+          output: null,
+        })
+        .onConflict((oc) => oc.columns(['workflow_id', 'function_num']).doNothing())
+        .returning('workflow_id')
+        .executeTakeFirst();
+      if (inserted === undefined) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   static async #recordOutput(

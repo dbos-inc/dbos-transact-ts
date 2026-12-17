@@ -150,14 +150,18 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    const rows = await this.#db/*sql*/ `
-      INSERT INTO ${this.#db(this.schemaName)}.transaction_completion (workflow_id, function_num, error)
-      VALUES (${checkpointWorkflowID(workflowID)}, ${stepID}, ${error})
-      ON CONFLICT (workflow_id, function_num) DO NOTHING
-      RETURNING workflow_id`;
-    if (rows.length === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
+    await this.#db.begin(async (client) => {
+      const rows = await client/*sql*/ `
+        INSERT INTO ${client(this.schemaName)}.transaction_completion (workflow_id, function_num, error)
+        VALUES (${checkpointWorkflowID(workflowID)}, ${stepID}, ${error})
+        ON CONFLICT (workflow_id, function_num) DO NOTHING
+        RETURNING workflow_id`;
+      if (rows.length === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   async invokeTransactionFunction<This, Args extends unknown[], Return>(
