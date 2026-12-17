@@ -970,18 +970,10 @@ export function* unwrapErrors(e: unknown): Generator<unknown, void, void> {
   }
 }
 
-// Errors of a named prepared statement the connection no longer holds or can no longer run; see queryPrepared.
-const LOST_PREPARED_STATEMENT_CODES = new Set(['26000', '42P05', '0A000']);
-// Such errors once prepared statements were turned off, so a rerun goes unprepared.
-const unpreparedRetries = new WeakSet<object>();
-
 // "What could possibly go wrong?"
 export function retriablePostgresException(err: unknown): boolean {
   // Dig into AggregateErrors of various types
   for (const e of unwrapErrors(err)) {
-    if (typeof e === 'object' && e !== null && unpreparedRetries.has(e)) {
-      return true;
-    }
     const anyErr = e as AnyErr;
 
     // For Postgres errors, check the code
@@ -1251,8 +1243,10 @@ export class SystemDatabase {
   usePreparedStatements: boolean = true;
   // Statement names by text: one text per name, as node-pg refuses a name reused for another text.
   readonly #preparedNames: Map<string, string> = new Map();
-  // Connections a caller owns run unprepared: no retry there would rerun a statement the connection lost.
+  // Connections a caller owns run unprepared, so a lost statement can't abort the caller's own transaction.
   readonly #callerClients = new WeakSet<object>();
+  // Whether a lost prepared statement was logged, so a misconfigured pooler is reported once.
+  #reportedLostStatement = false;
 
   constructor(
     readonly systemDatabaseUrl: string,
@@ -7017,11 +7011,7 @@ export class SystemDatabase {
     }
   }
 
-  /**
-   * Run a statement every workflow or step runs, as a named prepared statement so the server parses and plans it
-   * once per connection. If a connection loses one (as behind a pooler that does not keep them), prepared
-   * statements are turned off and the error is made retriable, so the operation reruns unprepared.
-   */
+  /** Run a statement every workflow or step runs as a named prepared statement, which the server parses and plans once per connection. */
   async queryPrepared<T extends QueryResultRow>(
     client: ClientBase | Pool,
     text: string,
@@ -7038,16 +7028,13 @@ export class SystemDatabase {
     try {
       return await client.query<T>({ name, text, values });
     } catch (e) {
-      if (isPgDatabaseError(e) && LOST_PREPARED_STATEMENT_CODES.has(e.code ?? '')) {
-        if (this.usePreparedStatements) {
-          this.usePreparedStatements = false;
-          this.logger.warn(
-            `The system database lost a prepared statement (${e.code}: ${e.message}), as a connection pooler ` +
-              'that does not keep prepared statements would; running statements unprepared from now on. ' +
-              'Set systemDatabasePreparedStatements to false to skip this.',
-          );
-        }
-        unpreparedRetries.add(e);
+      // A transaction-mode pooler that does not keep prepared statements moves a session between server connections.
+      if (isPgDatabaseError(e) && (e.code === '26000' || e.code === '42P05') && !this.#reportedLostStatement) {
+        this.#reportedLostStatement = true;
+        this.logger.error(
+          `The system database lost a prepared statement (${e.code}: ${e.message}), as a connection pooler in ` +
+            'transaction mode that does not keep prepared statements would. Set systemDatabasePreparedStatements to false.',
+        );
       }
       throw e;
     }

@@ -92,7 +92,7 @@ describeUnlessSharded('prepared-statements', () => {
     }
   });
 
-  test('a lost prepared statement turns them off, and the rerun succeeds', async () => {
+  test('a lost prepared statement fails, and is not retried', async () => {
     DBOS.setConfig(config);
     await DBOS.launch();
     const text = 'SELECT $1::int4 AS v';
@@ -108,15 +108,12 @@ describeUnlessSharded('prepared-statements', () => {
           (e: unknown) => e,
         );
       expect((lost as { code?: string }).code).toBe('26000');
-      expect(retriablePostgresException(lost)).toBe(true);
-      expect(sysdb().usePreparedStatements).toBe(false);
-      const { rows } = await sysdb().queryPrepared<{ v: number }>(client, text, [3]);
-      expect(rows[0].v).toBe(3);
-      expect(await preparedNames(client)).toEqual([]);
+      expect(retriablePostgresException(lost)).toBe(false);
+      expect(sysdb().usePreparedStatements).toBe(true);
     } finally {
-      client.release();
+      // Discarded, as node-pg still believes this connection holds the statements the server dropped.
+      client.release(true);
     }
-    await expect(DBOS.startWorkflow(workflow)(1).then((h) => h.getResult())).resolves.toBe(12);
   });
 
   test('systemDatabasePreparedStatements: false runs them unprepared', async () => {
