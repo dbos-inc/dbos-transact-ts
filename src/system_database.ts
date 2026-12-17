@@ -2513,7 +2513,7 @@ export class SystemDatabase {
     // Inside a workflow this runs on the transaction's client: taking a second pool connection while
     // holding the first deadlocks the pool once every connection is held by a waiting caller.
     const funcGetStatus = async (client?: PoolClient) => {
-      const statuses = await this.#listWorkflows({ workflowIDs: [workflowID], shardKey }, {}, client);
+      const statuses = await this.#listWorkflows({ workflowIDs: [workflowID], shardKey }, { prepared: true }, client);
       const status = statuses.find((s) => s.workflowUUID === workflowID);
       return status ? JSON.stringify(status) : null;
     };
@@ -4064,7 +4064,8 @@ export class SystemDatabase {
         const params: unknown[] = [];
         const target = this.wf('ws', workflowID, params);
         ({ rows } = await this.#pollWithLimiter(() =>
-          this.pool.query<workflow_status>(
+          this.queryPrepared<workflow_status>(
+            this.pool,
             `SELECT ws.status, COALESCE(wo.output, ws.output) AS output,
                     COALESCE(wo.error, ws.error) AS error, ws.serialization
              FROM "${this.schemaName}".workflow_status ws
@@ -4837,7 +4838,7 @@ export class SystemDatabase {
     const completedAt = Date.now();
     // A sharded database's router takes plain statements, and no owner means no lock.
     if (this.sharded || ownerXid === undefined) {
-      await client.query(insert, params);
+      await this.queryPrepared(client, insert, params);
       // After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
       if (step !== undefined) {
         await this.recordOperationResultInternal(
@@ -4880,7 +4881,8 @@ export class SystemDatabase {
          RETURNING completed_at_epoch_ms
        )`;
     }
-    const { rows } = await client.query<{ owner_xid: string | null; completed_at: string | number | null }>(
+    const { rows } = await this.queryPrepared<{ owner_xid: string | null; completed_at: string | number | null }>(
+      client,
       `WITH inserted AS (${insert} RETURNING 1)
        , locked AS (
          SELECT owner_xid FROM "${this.schemaName}".workflow_status
@@ -4932,12 +4934,13 @@ export class SystemDatabase {
     const params: unknown[] = [key, offset];
     const target = this.wf('ws', workflowID, params);
     const result = await this.#pollWithLimiter(() =>
-      this.pool.query<{
+      this.queryPrepared<{
         status: string;
         value: string | null;
         serialization: string | null;
         stream_offset: number | null;
       }>(
+        this.pool,
         // "offset" is a reserved word, so alias it (stream_offset) to read it back plainly.
         `SELECT ws.status AS status, s.value AS value, s.serialization AS serialization, s."offset" AS stream_offset
          FROM "${this.schemaName}".workflow_status ws
@@ -5666,7 +5669,8 @@ export class SystemDatabase {
    */
   async #listWorkflows(
     input: GetWorkflowsInput,
-    options: { keyedIDs?: boolean } = {},
+    // prepared: run an ID-keyed read as a named prepared statement (see queryPrepared), for a caller on the hot path.
+    options: { keyedIDs?: boolean; prepared?: boolean } = {},
     client?: PoolClient,
   ): Promise<WorkflowStatusInternal[]> {
     const schemaName = this.schemaName;
@@ -5915,7 +5919,9 @@ export class SystemDatabase {
 
     // An ID-keyed read is bounded by its ID list, so it takes no cap: a status lookup must not fail its own caller.
     const result = idKeyed
-      ? await (client ?? this.pool).query<workflow_status>(query, params)
+      ? options.prepared
+        ? await this.queryPrepared<workflow_status>(client ?? this.pool, query, params)
+        : await (client ?? this.pool).query<workflow_status>(query, params)
       : await this.observabilityQuery((c) => c.query<workflow_status>(query, params));
     return result.rows.map(mapWorkflowStatus);
   }
