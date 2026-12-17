@@ -1251,6 +1251,8 @@ export class SystemDatabase {
   usePreparedStatements: boolean = true;
   // Statement names by text: one text per name, as node-pg refuses a name reused for another text.
   readonly #preparedNames: Map<string, string> = new Map();
+  // Connections a caller owns run unprepared: no retry there would rerun a statement the connection lost.
+  readonly #callerClients = new WeakSet<object>();
 
   constructor(
     readonly systemDatabaseUrl: string,
@@ -1867,6 +1869,7 @@ export class SystemDatabase {
     serialization: SysDBSerializationFormat | null;
   }> {
     if (client !== undefined) {
+      this.#callerClients.add(client);
       return await this.initWorkflowStatusInternal(client, initStatus, creatorXid, reusePolicy);
     }
     return await this.initWorkflowStatusStandalone(initStatus, creatorXid, reusePolicy);
@@ -7024,7 +7027,7 @@ export class SystemDatabase {
     text: string,
     values: unknown[],
   ): Promise<QueryResult<T>> {
-    if (!this.usePreparedStatements) {
+    if (!this.usePreparedStatements || this.#callerClients.has(client)) {
       return await client.query<T>(text, values);
     }
     let name = this.#preparedNames.get(text);

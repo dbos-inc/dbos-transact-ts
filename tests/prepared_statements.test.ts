@@ -42,8 +42,41 @@ describeUnlessSharded('prepared-statements', () => {
     DBOS.setConfig(config);
     await DBOS.launch();
     expect(sysdb().usePreparedStatements).toBe(true);
-    for (let i = 0; i < 8; i++) {
-      await expect(DBOS.startWorkflow(workflow)(i).then((h) => h.getResult())).resolves.toBe(6 * i + 6);
+    // Every statement the system pool's connections run, as each call names it.
+    const proto = (sysdb().pool as unknown as { Client: { prototype: { query: (...args: unknown[]) => unknown } } })
+      .Client.prototype;
+    const issued: { name?: string; text: string }[] = [];
+    const original = proto.query;
+    proto.query = function (this: unknown, ...args: unknown[]) {
+      const config = args[0];
+      if (typeof config === 'string') issued.push({ text: config });
+      else if (typeof config === 'object' && config !== null && 'text' in config) {
+        issued.push(config as { name?: string; text: string });
+      }
+      return original.apply(this, args);
+    };
+    try {
+      for (let i = 0; i < 8; i++) {
+        await expect(DBOS.startWorkflow(workflow)(i).then((h) => h.getResult())).resolves.toBe(6 * i + 6);
+      }
+    } finally {
+      proto.query = original;
+    }
+    const hotPath = {
+      statusInsert: /^INSERT INTO "dbos"\.workflow_status /,
+      inputInsert: /^INSERT INTO "dbos"\.workflow_input /,
+      replayRead: /^SELECT ws\.status, oo\.output/,
+      checkpoint: /^INSERT INTO "dbos"\.operation_outputs/,
+      completion: /^WITH updated AS/,
+    };
+    for (const [statement, shape] of Object.entries(hotPath)) {
+      const calls = issued.filter((q) => shape.test(q.text.trim()));
+      // Named with the statement, so a failure says which one ran unprepared or not at all.
+      expect({
+        statement,
+        ran: calls.length > 0,
+        unnamed: calls.filter((q) => !q.name?.startsWith('dbos_')).length,
+      }).toEqual({ statement, ran: true, unnamed: 0 });
     }
     const client = await sysdb().pool.connect();
     try {
@@ -53,6 +86,7 @@ describeUnlessSharded('prepared-statements', () => {
       // The same text reuses its statement.
       const { rows } = await sysdb().queryPrepared<{ v: number }>(client, 'SELECT $1::int4 AS v', [2]);
       expect(rows[0].v).toBe(2);
+      expect(await preparedNames(client)).toContain(name);
     } finally {
       client.release();
     }
