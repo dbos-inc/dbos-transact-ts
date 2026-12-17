@@ -259,9 +259,7 @@ export interface DBOSConfig {
   /**
    * Whether the statements every workflow and step runs against the system database are named prepared
    * statements, which the server parses and plans once per connection rather than on every call. Defaults to true.
-   * Set to false behind a connection pooler in transaction mode that does not keep prepared statements, such as
-   * PgBouncer with `max_prepared_statements = 0` (its default before 1.24); there they fail with
-   * "prepared statement does not exist".
+   * Set to false behind a connection pooler that does not support prepared statements.
    */
   systemDatabasePreparedStatements?: boolean;
   /**

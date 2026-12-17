@@ -1239,11 +1239,11 @@ export class SystemDatabase {
   // pool would otherwise wait on the lock session and on any statement in flight.
   readonly retentionClients: Set<PoolClient> = new Set();
 
-  // Whether per-workflow hot-path statements run as named prepared statements; off after one is lost.
+  // Whether per-workflow hot-path statements run as named prepared statements, from systemDatabasePreparedStatements.
   usePreparedStatements: boolean = true;
   // Statement names by text: one text per name, as node-pg refuses a name reused for another text.
   readonly #preparedNames: Map<string, string> = new Map();
-  // Connections a caller owns run unprepared, so a lost statement can't abort the caller's own transaction.
+  // Connections a caller owns run unprepared, so DBOS leaves no statements in the caller's session.
   readonly #callerClients = new WeakSet<object>();
   // Whether a lost prepared statement was logged, so a misconfigured pooler is reported once.
   #reportedLostStatement = false;
@@ -4833,7 +4833,7 @@ export class SystemDatabase {
        FROM "${this.schemaName}".streams s
        WHERE ${this.wf('s', workflowID, params)} AND s.key = $1`;
     const completedAt = Date.now();
-    // A sharded database's router takes plain statements, and no owner means no lock.
+    // A sharded database's router takes no data-modifying CTE, and no owner means no lock.
     if (this.sharded || ownerXid === undefined) {
       await this.queryPrepared(client, insert, params);
       // After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
