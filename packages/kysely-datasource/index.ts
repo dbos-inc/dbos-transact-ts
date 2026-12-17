@@ -48,6 +48,14 @@ interface KyselyDataSourceContext<DB> {
 
 const asyncLocalCtx = new AsyncLocalStorage();
 
+function isAccessor(obj: object, prop: PropertyKey): boolean {
+  for (let o: object | null = obj; o !== null; o = Object.getPrototypeOf(o) as object | null) {
+    const descriptor = Object.getOwnPropertyDescriptor(o, prop);
+    if (descriptor) return descriptor.get !== undefined;
+  }
+  return false;
+}
+
 // kysely refuses transaction() on a Transaction but not startTransaction(), whose commit would end this one early.
 function refuseStartTransaction<DB>(client: Transaction<DB>): Transaction<DB> {
   return new Proxy(client, {
@@ -58,7 +66,8 @@ function refuseStartTransaction<DB>(client: Transaction<DB>): Transaction<DB> {
         };
       }
       const value = Reflect.get(target, prop, target) as unknown;
-      if (typeof value !== 'function') return value;
+      // A getter's value, such as the function module `fn`, is not a method and keeps its own properties.
+      if (typeof value !== 'function' || isAccessor(target, prop)) return value;
       // Called on the target, whose private fields a proxy cannot reach.
       return (...args: unknown[]) => {
         const result = Reflect.apply(value, target, args) as unknown;
