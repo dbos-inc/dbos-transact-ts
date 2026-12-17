@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'async_hooks';
 import { currentOwnerXid, functionIDGetIncrement, getCurrentContextStore, runWithDataSourceContext } from './context';
 import { DBOS } from './dbos';
 import { DBOSExecutor, OperationType } from './dbos-executor';
@@ -476,9 +475,6 @@ function isDriverRetriable<Return>(error: unknown, options: DataSourceTransactio
   return false;
 }
 
-// Set while a transaction attempt runs, so a transaction nested in it can tell.
-const transactionAttemptScope = new AsyncLocalStorage<true>();
-
 // Connection failures a nested transaction passed up, which its callers must not retry either.
 const nestedConnectionFailures = new WeakSet<object>();
 
@@ -493,7 +489,7 @@ function isNestedConnectionFailure(error: unknown): boolean {
 export async function runDataSourceTransaction<Return>(options: DataSourceTransactionOptions<Return>): Promise<Return> {
   const { workflowID, stepID, saveResults } = options;
   // A nested transaction may be waiting on a connection its caller holds, so retrying it could wait forever.
-  const nested = transactionAttemptScope.getStore() === true;
+  const nested = getCurrentContextStore()?.inNestedTx === true;
 
   let serializationWaitMS = 1;
   const serializationBackoffFactor = 1.5;
@@ -561,22 +557,20 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
 
     const progress = { phase: 'start' as TransactionPhase, functionRunning: false, retryForbidden: false };
     try {
-      return await transactionAttemptScope.run(true, () =>
-        options.attempt(
-          async (fn) => {
-            progress.phase = 'body';
-            progress.functionRunning = true;
-            const result = await fn().finally(() => {
-              progress.functionRunning = false;
-            });
-            progress.phase = 'commit';
-            return result;
-          },
-          () => {
-            // The attempt ended in a way the outcome checks cannot see, such as user code committing it.
-            progress.retryForbidden = true;
-          },
-        ),
+      return await options.attempt(
+        async (fn) => {
+          progress.phase = 'body';
+          progress.functionRunning = true;
+          const result = await fn().finally(() => {
+            progress.functionRunning = false;
+          });
+          progress.phase = 'commit';
+          return result;
+        },
+        () => {
+          // The attempt ended in a way the outcome checks cannot see, such as user code committing it.
+          progress.retryForbidden = true;
+        },
       );
     } catch (error) {
       if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {

@@ -44,6 +44,7 @@ export interface DBOSLocalCtx extends DBOSContextOptions {
   curStepFunctionId?: number; // If currently in a step, its function ID
   stepStatus?: StepStatus; // If currently in a step, its public status object
   curTxFunctionId?: number; // If currently in a tx, its function ID
+  inNestedTx?: boolean; // If the current tx was started inside another tx, which may hold the connection it waits for
   ownerXid?: string; // Token this execution wrote to the row's owner_xid; checkpoints land only while it still matches
   usedDataSources?: Set<DataSourceTransactionHandler>; // Data sources this workflow called; its checkpoints go when it completes
 }
@@ -215,6 +216,7 @@ export async function runWithDataSourceContext<R>(callnum: number, callback: () 
     {
       ...pctx,
       curTxFunctionId: callnum,
+      inNestedTx: pctx.curTxFunctionId !== undefined,
       logger: DBOSExecutor.globalInstance!.ctxLogger,
     },
     callback,
