@@ -741,27 +741,34 @@ describe('management-steps', () => {
   });
 });
 
-// As many workflows as pool connections register queues at once, each holding a connection for its step: none may need a second one.
+// As many workflows as free pool connections register queues at once, each holding a connection for its step: none may need a second one.
 describe('management-steps-small-pool', () => {
-  const poolSize = 2;
+  const workflows = 2;
   let config: DBOSConfig;
 
   beforeAll(() => {
-    config = { ...generateDBOSTestConfig(), systemDatabasePoolSize: poolSize };
+    const base = generateDBOSTestConfig();
+    // The notifications listener holds one connection for as long as DBOS runs.
+    config = { ...base, systemDatabasePoolSize: workflows + (base.useListenNotify === false ? 0 : 1) };
     DBOS.setConfig(config);
   });
 
   beforeEach(async () => {
+    // The background-job lock holds a connection while its jobs wait for another, starving a pool this small for its connect timeout.
+    jest
+      .spyOn(SystemDatabase.prototype, 'backgroundJobLock')
+      .mockImplementation(async (_jobName, callback) => await callback(undefined));
     await setUpDBOSTestSysDb(config);
     await DBOS.launch();
   });
 
   afterEach(async () => {
     await DBOS.shutdown();
+    jest.restoreAllMocks();
   });
 
   (usingSharding() ? test.skip : test)('concurrent-register-queue-with-a-small-pool', async () => {
-    const names = Array.from({ length: poolSize }, () => `small_pool_${randomUUID().slice(0, 8)}`);
+    const names = Array.from({ length: workflows }, () => `small_pool_${randomUUID().slice(0, 8)}`);
     let timer: NodeJS.Timeout | undefined;
     const hung = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('registerQueue hung')), 30000);
