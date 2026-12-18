@@ -22,7 +22,6 @@ import {
   messageLooksLikeLostPgConnection,
   messageLooksRetryable,
   nodeErrnoLooksRetryable,
-  retriableSQLState,
   unwrapErrors,
 } from './system_database';
 import { dbRetryConfig, sleepms } from './utils';
@@ -433,6 +432,29 @@ function transactionRetryKind<Return>(
   // Generic network failures inside the user function may come from something other than this database.
   if (phase !== 'body' && errors.some((e) => retriableSQLState(e) || networkFailure(e, options))) return 'connection';
   return undefined;
+}
+
+// The SQLSTATEs that mean a connection or server condition a rerun can outlast; whole classes also hold deterministic failures, such as 08P01 or 53200.
+const RETRIABLE_SQLSTATES = new Set([
+  '08000', // connection_exception
+  '08001', // sqlclient_unable_to_establish_sqlconnection
+  '08003', // connection_does_not_exist
+  '08004', // sqlserver_rejected_establishment_of_sqlconnection
+  '08006', // connection_failure
+  '40003', // statement_completion_unknown
+  '40P01', // deadlock_detected: the victim's transaction rolled back
+  '53300', // too_many_connections
+  '57P01', // admin_shutdown
+  '57P02', // crash_shutdown
+  '57P03', // cannot_connect_now
+  '57P05', // idle_session_timeout: a pooled connection that sat idle too long
+]);
+
+function retriableSQLState(error: unknown): boolean {
+  for (const e of unwrapErrors(error)) {
+    if (isPgDatabaseError(e) && RETRIABLE_SQLSTATES.has(e.code ?? '')) return true;
+  }
+  return false;
 }
 
 function isConnectionRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
