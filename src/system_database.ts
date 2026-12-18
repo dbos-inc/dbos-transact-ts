@@ -979,22 +979,19 @@ export function* unwrapErrors(e: unknown): Generator<unknown, void, void> {
 
 // "What could possibly go wrong?"
 export function retriablePostgresException(err: unknown): boolean {
-  return retriableSQLState(err) || retriableNetworkError(err);
-}
-
-function retriableSQLState(err: unknown): boolean {
   // Dig into AggregateErrors of various types
   for (const e of unwrapErrors(err)) {
     const anyErr = e as AnyErr;
-    if (isPgDatabaseError(anyErr) && sqlStateLooksRetryable(anyErr.code)) return true;
-  }
-  return false;
-}
 
-function retriableNetworkError(err: unknown): boolean {
-  for (const e of unwrapErrors(err)) {
+    // For Postgres errors, check the code
+    if (isPgDatabaseError(anyErr) && sqlStateLooksRetryable(anyErr.code)) {
+      return true;
+    }
+
     // Look for node-like retriable errors
-    if (nodeErrnoLooksRetryable(e as AnyErr)) return true;
+    if (nodeErrnoLooksRetryable(anyErr)) {
+      return true;
+    }
 
     // Also, check for network issues in the string
     if (e instanceof Error) {

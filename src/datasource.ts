@@ -416,7 +416,8 @@ function transactionRetryKind<Return>(
 ): RetryKind | undefined {
   if (isDriverNonRetriable(error, options)) return undefined;
   const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
-  if (errors.some(isPGRetriableTransactionError)) return 'serialization';
+  // A deadlock victim's transaction is rolled back like a serialization failure's, so it reruns the same way.
+  if (errors.some((e) => isPGRetriableTransactionError(e) || getPGErrorCode(e) === '40P01')) return 'serialization';
   // A commit cut off without a recorded outcome may have landed, so running the transaction again could apply it twice.
   if (phase === 'commit' && !options.saveResults && !options.readOnly) return undefined;
   if (functionRunning && options.mayAbandonFunction) return undefined;
