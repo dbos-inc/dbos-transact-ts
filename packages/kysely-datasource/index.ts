@@ -20,7 +20,7 @@ import {
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'async_hooks';
 import { Kysely, sql, Transaction, IsolationLevel, PostgresDialect } from 'kysely';
-import { Pool, PoolConfig, type PoolClient } from 'pg';
+import { Pool, PoolConfig } from 'pg';
 import { SuperJSON } from 'superjson';
 
 export interface transaction_completion {
@@ -47,9 +47,6 @@ interface KyselyDataSourceContext<DB> {
 }
 
 const asyncLocalCtx = new AsyncLocalStorage();
-
-// kysely never exposes its pg client, so an attempt learns of it as kysely takes it from a pool this package made.
-const attemptClientWatcher = new AsyncLocalStorage<(client: PoolClient) => void>();
 
 function isAccessor(obj: object, prop: PropertyKey): boolean {
   for (let o: object | null = obj; o !== null; o = Object.getPrototypeOf(o) as object | null) {
@@ -112,12 +109,6 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
   static #createPool(config: PoolConfig): Pool {
     const pool = new Pool(config);
     guardDataSourcePoolPG(pool, 'KyselyDataSource');
-    const connect = pool.connect.bind(pool) as () => Promise<PoolClient>;
-    pool.connect = () =>
-      connect().then((client) => {
-        attemptClientWatcher.getStore()?.(client);
-        return client;
-      });
     return pool;
   }
 
@@ -255,7 +246,7 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: async (body, _forbidRetry, reportSessionError) => {
+      attempt: (body) => {
         let trx = this.#kyselyDB.transaction();
         if (config?.readOnly) {
           trx = trx.setAccessMode('read only');
@@ -263,41 +254,24 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
         if (config?.isolationLevel) {
           trx = trx.setIsolationLevel(config.isolationLevel);
         }
-        // pg reports a server error that arrives between queries, such as a timeout ending the session, only as an event.
-        const watched: PoolClient[] = [];
-        const watch = (client: PoolClient) => {
-          client.on('error', reportSessionError);
-          watched.push(client);
-        };
-        try {
-          return await attemptClientWatcher.run(watch, () =>
-            trx.execute((client) =>
-              body(async () => {
-                // execute user's transaction function
-                const result = await asyncLocalCtx.run(
-                  { client: refuseStartTransaction(client), owner: this },
-                  async () => {
-                    return await func.call(target, ...args);
-                  },
-                );
+        return trx.execute((client) =>
+          body(async () => {
+            // execute user's transaction function
+            const result = await asyncLocalCtx.run(
+              { client: refuseStartTransaction(client), owner: this },
+              async () => {
+                return await func.call(target, ...args);
+              },
+            );
 
-                // save the output of read/write transactions
-                if (saveResults) {
-                  await KyselyTransactionHandler.#recordOutput(
-                    client,
-                    workflowID,
-                    stepID!,
-                    SuperJSON.stringify(result),
-                  );
-                }
+            // save the output of read/write transactions
+            if (saveResults) {
+              await KyselyTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
+            }
 
-                return result;
-              }),
-            ),
-          );
-        } finally {
-          for (const client of watched) client.removeListener('error', reportSessionError);
-        }
+            return result;
+          }),
+        );
       },
     });
   }

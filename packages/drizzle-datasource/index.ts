@@ -121,11 +121,8 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
   async #transaction<T>(
     func: (client: NodePgDatabase<{ [key: string]: object }>) => Promise<T>,
     config?: PgTransactionConfig,
-    onSessionError?: (error: unknown) => void,
   ): Promise<T> {
     const poolClient = await this.#pool.connect();
-    // pg reports a server error that arrives between queries, such as a timeout ending the session, only as an event.
-    if (onSessionError) poolClient.on('error', onSessionError);
     let inTransaction = false;
     try {
       return await drizzle({ client: poolClient, schema: this.entities }).transaction(func, config);
@@ -134,7 +131,6 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       inTransaction = error instanceof DrizzleQueryError && /^(begin\b|rollback$)/i.test(error.query.trim());
       throw error;
     } finally {
-      if (onSessionError) poolClient.removeListener('error', onSessionError);
       poolClient.release(inTransaction);
     }
   }
@@ -226,7 +222,7 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body, _forbidRetry, reportSessionError) =>
+      attempt: (body) =>
         this.#transaction(
           (client) =>
             body(async () => {
@@ -249,7 +245,6 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
               return result;
             }),
           { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
-          reportSessionError,
         ),
       isDriverQueryError: (error) => error instanceof DrizzleQueryError,
     });

@@ -18,7 +18,6 @@ import {
   runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'async_hooks';
-import type { EventEmitter } from 'events';
 import knex, { type Knex } from 'knex';
 import { SuperJSON } from 'superjson';
 
@@ -214,34 +213,26 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body, forbidRetry, reportSessionError) =>
+      attempt: (body, forbidRetry) =>
         this.#knexDB.transaction<Return>(
-          async (client) => {
+          (client) => {
             // knex calls this even when BEGIN failed, so the user function must not run in an already-ended transaction.
-            if (client.isCompleted()) throw new Error('The transaction failed to begin');
+            if (client.isCompleted()) return Promise.reject(new Error('The transaction failed to begin'));
             // A commit by user code may have landed without its output, so the attempt must not be retried.
             const userClient = reportUserCommit(client, forbidRetry);
-            // The transaction's client hands back its own pg connection, which reports errors between queries as events.
-            const txClient = client.client as { acquireConnection(): Promise<EventEmitter> };
-            const connection = await txClient.acquireConnection();
-            connection.on('error', reportSessionError);
-            try {
-              return await body(async () => {
-                // execute user's transaction function
-                const result = await asyncLocalCtx.run({ client: userClient, owner: this }, async () => {
-                  return await func.call(target, ...args);
-                });
-
-                // save the output of read/write transactions
-                if (saveResults) {
-                  await KnexTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
-                }
-
-                return result;
+            return body(async () => {
+              // execute user's transaction function
+              const result = await asyncLocalCtx.run({ client: userClient, owner: this }, async () => {
+                return await func.call(target, ...args);
               });
-            } finally {
-              connection.removeListener('error', reportSessionError);
-            }
+
+              // save the output of read/write transactions
+              if (saveResults) {
+                await KnexTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
+              }
+
+              return result;
+            });
           },
           { isolationLevel: config?.isolationLevel, readOnly: config?.readOnly },
         ),

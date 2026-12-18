@@ -19,7 +19,6 @@ import {
 } from '@dbos-inc/dbos-sdk/datasource';
 import { DataSource, type DataSourceOptions, EntityManager, QueryFailedError, type QueryRunner } from 'typeorm';
 import { AsyncLocalStorage } from 'async_hooks';
-import type { EventEmitter } from 'events';
 import { SuperJSON } from 'superjson';
 
 export interface TypeORMTransactionConfig extends PGTransactionConfig {
@@ -236,42 +235,31 @@ class TypeOrmTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: async (body, forbidRetry, reportSessionError) => {
-        let connection: EventEmitter | undefined;
-        try {
-          return await this.dataSource.transaction(isolationLevel, async (entityManager: EntityManager) => {
-            // pg reports a server error that arrives between queries, such as a timeout ending the session, only as an event.
-            const runner = entityManager.queryRunner as { databaseConnection?: EventEmitter } | undefined;
-            connection = typeof runner?.databaseConnection?.on === 'function' ? runner.databaseConnection : undefined;
-            connection?.on('error', reportSessionError);
+      attempt: (body, forbidRetry) =>
+        this.dataSource.transaction(isolationLevel, async (entityManager: EntityManager) => {
+          if (readOnly) {
+            await entityManager.query('SET TRANSACTION READ ONLY');
+          }
 
-            if (readOnly) {
-              await entityManager.query('SET TRANSACTION READ ONLY');
+          return await body(async () => {
+            const result = await asyncLocalCtx.run({ entityManager, owner: this }, async () => {
+              return await reportingUserCommit(entityManager, forbidRetry, () => func.call(target, ...args));
+            });
+
+            // save the output of read/write transactions
+            if (saveResults) {
+              await TypeOrmTransactionHandler.#recordOutput(
+                entityManager,
+                workflowID,
+                stepID!,
+                SuperJSON.stringify(result),
+                this.schemaName,
+              );
             }
 
-            return await body(async () => {
-              const result = await asyncLocalCtx.run({ entityManager, owner: this }, async () => {
-                return await reportingUserCommit(entityManager, forbidRetry, () => func.call(target, ...args));
-              });
-
-              // save the output of read/write transactions
-              if (saveResults) {
-                await TypeOrmTransactionHandler.#recordOutput(
-                  entityManager,
-                  workflowID,
-                  stepID!,
-                  SuperJSON.stringify(result),
-                  this.schemaName,
-                );
-              }
-
-              return result;
-            });
+            return result;
           });
-        } finally {
-          connection?.removeListener('error', reportSessionError);
-        }
-      },
+        }),
       isDriverQueryError: (error) => error instanceof QueryFailedError,
     });
   }

@@ -165,15 +165,12 @@ class NodePostgresTransactionHandler implements DataSourceTransactionHandler {
   async #transaction<Return>(
     func: (client: ClientBase) => Promise<Return>,
     config: NodePostgresTransactionOptions = {},
-    onSessionError?: (error: unknown) => void,
   ): Promise<Return> {
     const isolationLevel = config?.isolationLevel ? `ISOLATION LEVEL ${config.isolationLevel}` : '';
     const readOnly = config?.readOnly ?? false;
     const accessMode = config?.readOnly === undefined ? '' : readOnly ? 'READ ONLY' : 'READ WRITE';
 
     const client = await this.#pool.connect();
-    // pg reports a server error that arrives between queries, such as a timeout ending the session, only as an event.
-    if (onSessionError) client.on('error', onSessionError);
     let rollbackFailed = false;
     try {
       await client.query(/*sql*/ `BEGIN ${isolationLevel} ${accessMode}`);
@@ -189,7 +186,6 @@ class NodePostgresTransactionHandler implements DataSourceTransactionHandler {
       }
       throw error;
     } finally {
-      if (onSessionError) client.removeListener('error', onSessionError);
       // A client whose ROLLBACK failed may still be inside the transaction, so the pool must discard it.
       client.release(rollbackFailed);
     }
@@ -217,7 +213,7 @@ class NodePostgresTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body, _forbidRetry, reportSessionError) =>
+      attempt: (body) =>
         this.#transaction<Return>(
           (client) =>
             body(async () => {
@@ -240,7 +236,6 @@ class NodePostgresTransactionHandler implements DataSourceTransactionHandler {
               return result;
             }),
           config,
-          reportSessionError,
         ),
     });
   }
