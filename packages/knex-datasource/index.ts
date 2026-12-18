@@ -18,6 +18,7 @@ import {
   runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'async_hooks';
+import type { EventEmitter } from 'events';
 import knex, { type Knex } from 'knex';
 import { SuperJSON } from 'superjson';
 
@@ -51,7 +52,7 @@ function isKnexAcquireTimeout(error: unknown): boolean {
 // A query timeout keeps the code of a failed cancel, and retrying would rerun the query the timeout bounded.
 function isKnexQueryTimeout(error: unknown): boolean {
   if (!(error instanceof Error) || typeof (error as { timeout?: unknown }).timeout !== 'number') return false;
-  return /^(Defined query timeout|After query timeout) of \d+ms exceeded/.test(error.message);
+  return /^(Defined query timeout|After query timeout) of /.test(error.message);
 }
 
 // knex commits the transaction as soon as user code calls commit, while that code may still be running.
@@ -213,26 +214,34 @@ class KnexTransactionHandler implements DataSourceTransactionHandler {
       readOnly,
       checkExecution: () => this.#checkExecution(workflowID!, stepID!),
       recordError: (error) => this.#recordError(workflowID!, stepID!, error),
-      attempt: (body, forbidRetry) =>
+      attempt: (body, forbidRetry, reportSessionError) =>
         this.#knexDB.transaction<Return>(
-          (client) => {
+          async (client) => {
             // knex calls this even when BEGIN failed, so the user function must not run in an already-ended transaction.
-            if (client.isCompleted()) return Promise.reject(new Error('The transaction failed to begin'));
+            if (client.isCompleted()) throw new Error('The transaction failed to begin');
             // A commit by user code may have landed without its output, so the attempt must not be retried.
             const userClient = reportUserCommit(client, forbidRetry);
-            return body(async () => {
-              // execute user's transaction function
-              const result = await asyncLocalCtx.run({ client: userClient, owner: this }, async () => {
-                return await func.call(target, ...args);
+            // The transaction's client hands back its own pg connection, which reports errors between queries as events.
+            const txClient = client.client as { acquireConnection(): Promise<EventEmitter> };
+            const connection = await txClient.acquireConnection();
+            connection.on('error', reportSessionError);
+            try {
+              return await body(async () => {
+                // execute user's transaction function
+                const result = await asyncLocalCtx.run({ client: userClient, owner: this }, async () => {
+                  return await func.call(target, ...args);
+                });
+
+                // save the output of read/write transactions
+                if (saveResults) {
+                  await KnexTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
+                }
+
+                return result;
               });
-
-              // save the output of read/write transactions
-              if (saveResults) {
-                await KnexTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
-              }
-
-              return result;
-            });
+            } finally {
+              connection.removeListener('error', reportSessionError);
+            }
           },
           { isolationLevel: config?.isolationLevel, readOnly: config?.readOnly },
         ),

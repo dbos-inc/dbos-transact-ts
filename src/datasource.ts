@@ -388,8 +388,15 @@ export interface DataSourceTransactionOptions<Return> {
   readOnly: boolean;
   checkExecution: () => Promise<RecordedTransactionStep | undefined>;
   recordError: (serializedError: string) => Promise<void>;
-  /** Run one transaction, passing the user function and its output recording through `body` inside it. */
-  attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>, forbidRetry: () => void) => Promise<Return>;
+  /**
+   * Run one transaction, passing the user function and its output recording through `body` inside it.
+   * `reportSessionError` takes any error the server reports on the attempt's connection outside a query.
+   */
+  attempt: (
+    body: <T>(fn: () => Promise<T>) => Promise<T>,
+    forbidRetry: () => void,
+    reportSessionError: (error: unknown) => void,
+  ) => Promise<Return>;
   /** The driver's own transient connection failures, checked against every error in the chain. */
   isDriverRetriable?: (error: unknown) => boolean;
   /** The driver's errors that must never be retried whatever they carry, checked against every error in the chain. */
@@ -496,6 +503,20 @@ function isDriverRetriable<Return>(error: unknown, options: DataSourceTransactio
   return false;
 }
 
+// The server ends a transaction that runs or idles past these limits, and a rerun would only hit them again.
+const TRANSACTION_TIMEOUT_SQLSTATES = new Set(['25P03', '25P04']);
+
+function hasTransactionTimeout<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
+  for (const candidate of errors) {
+    for (const e of unwrapErrors(candidate)) {
+      const code = (e as { code?: unknown } | null | undefined)?.code;
+      if (typeof code === 'string' && TRANSACTION_TIMEOUT_SQLSTATES.has(code)) return true;
+    }
+  }
+  return false;
+}
+
 /** Run a data source transaction, retrying transient failures instead of recording them as the step's outcome. */
 export async function runDataSourceTransaction<Return>(options: DataSourceTransactionOptions<Return>): Promise<Return> {
   const { workflowID, stepID, saveResults } = options;
@@ -564,21 +585,36 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       return replayRecordedStep<Return>(recorded);
     }
 
-    const progress = { phase: 'start' as TransactionPhase, functionRunning: false, retryForbidden: false };
+    const progress = {
+      phase: 'start' as TransactionPhase,
+      functionRunning: false,
+      retryForbidden: false,
+      // The body's own failure, which a driver may replace with that of the ROLLBACK after it.
+      bodyErrors: [] as unknown[],
+      sessionErrors: [] as unknown[],
+    };
     try {
       return await options.attempt(
         async (fn) => {
           progress.phase = 'body';
           progress.functionRunning = true;
-          const result = await fn().finally(() => {
-            progress.functionRunning = false;
-          });
+          const result = await fn()
+            .catch((e: unknown) => {
+              progress.bodyErrors.push(e);
+              throw e;
+            })
+            .finally(() => {
+              progress.functionRunning = false;
+            });
           progress.phase = 'commit';
           return result;
         },
         () => {
           // The attempt ended in a way the outcome checks cannot see, such as user code committing it.
           progress.retryForbidden = true;
+        },
+        (e) => {
+          progress.sessionErrors.push(e);
         },
       );
     } catch (error) {
@@ -588,17 +624,23 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       // The new owner wins; recording an error here would replay it as this step's outcome.
       if (error instanceof DBOSWorkflowConflictError) throw error;
 
-      const retryKind = progress.retryForbidden
-        ? undefined
-        : transactionRetryKind(error, progress.phase, progress.functionRunning, options);
+      // A server timeout often reaches here only as a lost connection, so its own error is the one to record.
+      const timedOut = [error, ...progress.bodyErrors, ...progress.sessionErrors].find((e) =>
+        hasTransactionTimeout(e, options),
+      );
+      const retryKind =
+        progress.retryForbidden || timedOut !== undefined
+          ? undefined
+          : transactionRetryKind(error, progress.phase, progress.functionRunning, options);
       if (retryKind !== undefined) {
         await waitToRetry(retryKind, error);
         continue;
       }
 
+      const failure = timedOut ?? error;
       if (saveResults) {
         try {
-          await retryingConnection(() => options.recordError(SuperJSON.stringify(error)));
+          await retryingConnection(() => options.recordError(SuperJSON.stringify(failure)));
         } catch (recordError) {
           if (recordError instanceof DBOSStepAlreadyRecordedError) {
             return await replayConflictingStep();
@@ -606,7 +648,7 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
           throw recordError;
         }
       }
-      throw error;
+      throw failure;
     }
   }
 }
