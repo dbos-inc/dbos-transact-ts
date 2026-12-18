@@ -3,13 +3,9 @@
 import { DBOS, FunctionName } from '@dbos-inc/dbos-sdk';
 import {
   type DataSourceTransactionHandler,
-  isPGRetriableTransactionError,
-  DBOSError,
   DBOSStepAlreadyRecordedError,
-  DBOSWorkflowConflictError,
   assertStillOwnsWorkflow,
   checkpointWorkflowID,
-  replayRecordedStep,
   registerTransaction,
   runTransaction,
   DBOSDataSource,
@@ -20,6 +16,7 @@ import {
   migrateDataSourcePG,
   verifyDataSourcePG,
   guardDataSourcePoolPG,
+  runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'async_hooks';
 import { Kysely, sql, Transaction, IsolationLevel, PostgresDialect } from 'kysely';
@@ -50,6 +47,35 @@ interface KyselyDataSourceContext<DB> {
 }
 
 const asyncLocalCtx = new AsyncLocalStorage();
+
+function isAccessor(obj: object, prop: PropertyKey): boolean {
+  for (let o: object | null = obj; o !== null; o = Object.getPrototypeOf(o) as object | null) {
+    const descriptor = Object.getOwnPropertyDescriptor(o, prop);
+    if (descriptor) return descriptor.get !== undefined;
+  }
+  return false;
+}
+
+// kysely refuses transaction() on a Transaction but not startTransaction(), whose commit would end this one early.
+function refuseStartTransaction<DB>(client: Transaction<DB>): Transaction<DB> {
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'startTransaction') {
+        return () => {
+          throw new Error('calling the startTransaction method for a Transaction is not supported');
+        };
+      }
+      const value = Reflect.get(target, prop, target) as unknown;
+      // A getter's value, such as the function module `fn`, is not a method and keeps its own properties.
+      if (typeof value !== 'function' || isAccessor(target, prop)) return value;
+      // Called on the target, whose private fields a proxy cannot reach.
+      return (...args: unknown[]) => {
+        const result = Reflect.apply(value, target, args) as unknown;
+        return result instanceof Transaction ? refuseStartTransaction(result) : result;
+      };
+    },
+  });
+}
 
 function kyselyExecutor(db: Kysely<any>): DataSourceSQLExecutor {
   return async (text) => (await sql.raw<Record<string, unknown>>(text).execute(db)).rows;
@@ -154,31 +180,24 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    const inserted = await this.#kyselyDB
-      .insertInto('dbos.transaction_completion')
-      .values({
-        workflow_id: checkpointWorkflowID(workflowID),
-        function_num: stepID,
-        error,
-        output: null,
-      })
-      .onConflict((oc) => oc.columns(['workflow_id', 'function_num']).doNothing())
-      .returning('workflow_id')
-      .executeTakeFirst();
-    if (inserted === undefined) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
-  }
-
-  // A duplicate execution won the race, so its recorded outcome is the durable one.
-  async #replayConflictingStep<Return>(workflowID: string, stepID: number): Promise<Return> {
-    const recorded = await this.#checkExecution(workflowID, stepID);
-    if (recorded === undefined) {
-      throw new DBOSError(
-        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
-      );
-    }
-    return replayRecordedStep<Return>(recorded);
+    await this.#kyselyDB.transaction().execute(async (client) => {
+      const inserted = await client
+        .insertInto('dbos.transaction_completion')
+        .values({
+          workflow_id: checkpointWorkflowID(workflowID),
+          function_num: stepID,
+          error,
+          output: null,
+        })
+        .onConflict((oc) => oc.columns(['workflow_id', 'function_num']).doNothing())
+        .returning('workflow_id')
+        .executeTakeFirst();
+      if (inserted === undefined) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   static async #recordOutput(
@@ -220,19 +239,14 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
     const readOnly = config?.readOnly ?? false;
     const saveResults = !readOnly && workflowID !== undefined;
 
-    // Retry loop if appropriate
-    let retryWaitMS = 1;
-    const backoffFactor = 1.5;
-    const maxRetryWaitMS = 2000; // Maximum wait 2 seconds.
-
-    while (true) {
-      // Check to see if this tx has already been executed
-      const previousResult = saveResults ? await this.#checkExecution(workflowID, stepID!) : undefined;
-      if (previousResult) {
-        return replayRecordedStep<Return>(previousResult);
-      }
-
-      try {
+    return await runDataSourceTransaction<Return>({
+      workflowID,
+      stepID,
+      saveResults,
+      readOnly,
+      checkExecution: () => this.#checkExecution(workflowID!, stepID!),
+      recordError: (error) => this.#recordError(workflowID!, stepID!, error),
+      attempt: (body) => {
         let trx = this.#kyselyDB.transaction();
         if (config?.readOnly) {
           trx = trx.setAccessMode('read only');
@@ -240,49 +254,26 @@ class KyselyTransactionHandler implements DataSourceTransactionHandler {
         if (config?.isolationLevel) {
           trx = trx.setIsolationLevel(config.isolationLevel);
         }
-        const result = await trx.execute(async (client) => {
-          // execute user's transaction function
-          const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-            return await func.call(target, ...args);
-          });
+        return trx.execute((client) =>
+          body(async () => {
+            // execute user's transaction function
+            const result = await asyncLocalCtx.run(
+              { client: refuseStartTransaction(client), owner: this },
+              async () => {
+                return await func.call(target, ...args);
+              },
+            );
 
-          // save the output of read/write transactions
-          if (saveResults) {
-            await KyselyTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
-          }
-
-          return result;
-        });
-
-        return result;
-      } catch (error) {
-        if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
-          return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-        }
-        // The new owner wins; recording an error here would replay it as this step's outcome.
-        if (error instanceof DBOSWorkflowConflictError) throw error;
-        if (isPGRetriableTransactionError(error)) {
-          DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: retryWaitMS }, performance.now());
-          await new Promise((resolve) => setTimeout(resolve, retryWaitMS));
-          retryWaitMS = Math.min(retryWaitMS * backoffFactor, maxRetryWaitMS);
-          continue;
-        } else {
-          if (saveResults) {
-            const message = SuperJSON.stringify(error);
-            try {
-              await this.#recordError(workflowID, stepID!, message);
-            } catch (recordError) {
-              if (recordError instanceof DBOSStepAlreadyRecordedError) {
-                return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-              }
-              throw recordError;
+            // save the output of read/write transactions
+            if (saveResults) {
+              await KyselyTransactionHandler.#recordOutput(client, workflowID, stepID!, SuperJSON.stringify(result));
             }
-          }
 
-          throw error;
-        }
-      }
-    }
+            return result;
+          }),
+        );
+      },
+    });
   }
 }
 

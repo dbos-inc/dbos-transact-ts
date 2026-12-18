@@ -391,6 +391,9 @@ describe('dbos-tests', () => {
   });
 
   describe('workflow-timeout', () => {
+    // Long enough for a parent to start its child on a loaded runner; one that misses it never creates the child the test waits on.
+    const PARENT_DEADLINE_MS = 1000;
+
     test('workflow-withWorkflowTimeout', async () => {
       const workflowID: string = randomUUID();
       await DBOS.withNextWorkflowID(workflowID, async () => {
@@ -437,7 +440,7 @@ describe('dbos-tests', () => {
       const workflowID: string = randomUUID();
       const childID = `${workflowID}-0`;
       await DBOS.withNextWorkflowID(workflowID, async () => {
-        await DBOS.withWorkflowTimeout(100, async () => {
+        await DBOS.withWorkflowTimeout(PARENT_DEADLINE_MS, async () => {
           await expect(DBOSTimeoutTestClass.blockingParentStartWF()).rejects.toThrow(
             new DBOSWorkflowCancelledError(workflowID),
           );
@@ -460,7 +463,7 @@ describe('dbos-tests', () => {
       const childID = `${workflowID}-0`;
       const handle = await DBOS.startWorkflow(DBOSTimeoutTestClass, {
         workflowID,
-        timeoutMS: 100,
+        timeoutMS: PARENT_DEADLINE_MS,
       }).blockingParentStartWF();
       await expect(handle.getResult()).rejects.toThrow(new DBOSWorkflowCancelledError(workflowID));
       const status = await DBOS.getWorkflowStatus(workflowID);
@@ -479,7 +482,7 @@ describe('dbos-tests', () => {
       const workflowID: string = randomUUID();
       const childID = `${workflowID}-0`;
       await DBOS.withNextWorkflowID(workflowID, async () => {
-        await DBOS.withWorkflowTimeout(100, async () => {
+        await DBOS.withWorkflowTimeout(PARENT_DEADLINE_MS, async () => {
           await expect(DBOSTimeoutTestClass.blockingParentDirect()).rejects.toThrow(
             new DBOSWorkflowCancelledError(workflowID),
           );
@@ -502,7 +505,7 @@ describe('dbos-tests', () => {
       const childID = `${workflowID}-0`;
       const handle = await DBOS.startWorkflow(DBOSTimeoutTestClass, {
         workflowID,
-        timeoutMS: 100,
+        timeoutMS: PARENT_DEADLINE_MS,
       }).blockingParentDirect();
       await expect(handle.getResult()).rejects.toThrow(new DBOSWorkflowCancelledError(workflowID));
       const status = await DBOS.getWorkflowStatus(workflowID);
@@ -549,8 +552,8 @@ describe('dbos-tests', () => {
       const childID = `${workflowID}-0`;
       const handle = await DBOS.startWorkflow(DBOSTimeoutTestClass, {
         workflowID,
-        timeoutMS: 100,
-      }).timeoutParentStartWF(1000);
+        timeoutMS: PARENT_DEADLINE_MS,
+      }).timeoutParentStartWF(2 * PARENT_DEADLINE_MS);
       await expect(handle.getResult()).rejects.toThrow(new DBOSWorkflowCancelledError(workflowID));
       const status = await DBOS.getWorkflowStatus(workflowID);
       expect(status?.status).toBe(StatusString.CANCELLED);
@@ -588,8 +591,8 @@ describe('dbos-tests', () => {
       const childID = `${workflowID}-0`;
       const handle = await DBOS.startWorkflow(DBOSTimeoutTestClass, {
         workflowID,
-        timeoutMS: 100,
-      }).timeoutParentStartDetachedChild(500);
+        timeoutMS: PARENT_DEADLINE_MS,
+      }).timeoutParentStartDetachedChild(PARENT_DEADLINE_MS);
       await expect(handle.getResult()).rejects.toThrow(new DBOSWorkflowCancelledError(workflowID));
       await expect(handle.getStatus()).resolves.toMatchObject({
         status: StatusString.CANCELLED,
@@ -606,8 +609,8 @@ describe('dbos-tests', () => {
       const childID = `${workflowID}-0`;
       const handle = await DBOS.startWorkflow(DBOSTimeoutTestClass, {
         workflowID,
-        timeoutMS: 100,
-      }).timeoutParentStartDetachedChildWithSyntax(500);
+        timeoutMS: PARENT_DEADLINE_MS,
+      }).timeoutParentStartDetachedChildWithSyntax(PARENT_DEADLINE_MS);
       await expect(handle.getResult()).rejects.toThrow(new DBOSWorkflowCancelledError(workflowID));
       await expect(handle.getStatus()).resolves.toMatchObject({
         status: StatusString.CANCELLED,

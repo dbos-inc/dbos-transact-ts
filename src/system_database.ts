@@ -928,20 +928,27 @@ function sqlStateLooksRetryable(sqlstate: string | undefined): boolean {
   return RETRY_SQLSTATE_PREFIXES.has(prefix);
 }
 
-function nodeErrnoLooksRetryable(e: AnyErr): boolean {
+export function nodeErrnoLooksRetryable(e: AnyErr): boolean {
   const code = e.code;
   return !!code && RETRY_NODE_ERRNOS.has(code);
 }
 
-function messageLooksRetryable(msg: string): boolean {
+export function messageLooksLikeLostPgConnection(msg: string): boolean {
+  const m = msg.toLowerCase();
+  return (
+    m.includes('server closed the connection') ||
+    m.includes('connection terminated unexpectedly') ||
+    m.includes('client has encountered a connection error')
+  );
+}
+
+export function messageLooksRetryable(msg: string): boolean {
   const m = msg.toLowerCase();
   return (
     msg.includes('ECONNREFUSED') ||
     msg.includes('ECONNRESET') ||
     m.includes('connection timeout') ||
-    m.includes('server closed the connection') ||
-    m.includes('connection terminated unexpectedly') ||
-    m.includes('client has encountered a connection error') ||
+    messageLooksLikeLostPgConnection(msg) ||
     m.includes('timeout exceeded when trying to connect') ||
     m.includes('could not connect to server')
   );

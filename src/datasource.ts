@@ -13,9 +13,18 @@ import {
   DBOSError,
   DBOSInitializationError,
   DBOSInvalidWorkflowTransitionError,
+  DBOSWorkflowCancelledError,
   DBOSWorkflowConflictError,
 } from './error';
-import { advisoryLockKey } from './system_database';
+import {
+  advisoryLockKey,
+  isPgDatabaseError,
+  messageLooksLikeLostPgConnection,
+  messageLooksRetryable,
+  nodeErrnoLooksRetryable,
+  unwrapErrors,
+} from './system_database';
+import { dbRetryConfig, sleepms } from './utils';
 import { errorStackWithCause } from './telemetry/logs';
 import { runWithTrace, SpanStatusCode } from './telemetry/traces';
 import type { Pool } from 'pg';
@@ -139,6 +148,9 @@ export async function runTransaction<T>(
   const ds = getTransactionalDataSource(options.dsName);
 
   if (!DBOS.isWithinWorkflow()) {
+    if (DBOS.isInTransaction()) {
+      throw new DBOSInvalidWorkflowTransitionError(`Invalid call to \`${funcName}\` inside a \`transaction\``);
+    }
     return await runWithDataSourceContext(0, async () => {
       return await ds.invokeTransactionFunction(options.config ?? {}, undefined, callback);
     });
@@ -213,6 +225,11 @@ export function registerTransaction<This, Args extends unknown[], Return, Config
     const callFunc = reg.registeredFunction ?? reg.origFunction;
 
     if (!DBOS.isWithinWorkflow()) {
+      if (DBOS.isInTransaction()) {
+        throw new DBOSInvalidWorkflowTransitionError(
+          'Invalid call to a `transaction` function from within a `transaction`',
+        );
+      }
       return await runWithDataSourceContext(0, async () => {
         return await ds.invokeTransactionFunction(config, this, callFunc, ...rawArgs);
       });
@@ -357,6 +374,281 @@ export function replayRecordedStep<Return>(recorded: { output?: string | null; e
     throw SuperJSON.parse(recorded.error);
   }
   return (recorded.output ? SuperJSON.parse(recorded.output) : null) as Return;
+}
+
+/** An outcome a data source recorded for a transaction step. */
+export type RecordedTransactionStep = { output?: string | null; error?: string | null };
+
+export interface DataSourceTransactionOptions<Return> {
+  workflowID: string | undefined;
+  stepID: number | undefined;
+  /** Whether the transaction's outcome is checked for and recorded in the data source. */
+  saveResults: boolean;
+  readOnly: boolean;
+  checkExecution: () => Promise<RecordedTransactionStep | undefined>;
+  recordError: (serializedError: string) => Promise<void>;
+  /** Run one transaction, passing the user function and its output recording through `body` inside it. */
+  attempt: (body: <T>(fn: () => Promise<T>) => Promise<T>, forbidRetry: () => void) => Promise<Return>;
+  /** The driver's own transient connection failures, checked against every error in the chain. */
+  isDriverRetriable?: (error: unknown) => boolean;
+  /** The driver's errors that must never be retried whatever they carry, checked against every error in the chain. */
+  isDriverNonRetriable?: (error: unknown) => boolean;
+  /** Whether an error in the chain came from one of the driver's queries, so a network failure in it is the database's; one with a cause is judged by that cause alone. */
+  isDriverQueryError?: (error: unknown) => boolean;
+  /** Whether an error's message may quote the query, its arguments or row data, so its text says nothing about the connection. */
+  isDriverMessageQuoting?: (error: unknown) => boolean;
+  /** The database error a driver hides outside the cause chain, if any. */
+  unwrapDriverError?: (error: unknown) => unknown;
+  /** Set when the driver can fail a transaction while its user function still runs, so a retry could overlap it. */
+  mayAbandonFunction?: boolean;
+}
+
+/** Where an attempt failed: 'body' covers the user function and its output recording, 'commit' what follows. */
+type TransactionPhase = 'start' | 'body' | 'commit';
+
+type RetryKind = 'serialization' | 'connection';
+
+function transactionRetryKind<Return>(
+  error: unknown,
+  phase: TransactionPhase,
+  functionRunning: boolean,
+  options: DataSourceTransactionOptions<Return>,
+): RetryKind | undefined {
+  if (isDriverNonRetriable(error, options)) return undefined;
+  const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
+  // A deadlock victim's transaction is rolled back like a serialization failure's, so it reruns the same way.
+  if (errors.some((e) => isPGRetriableTransactionError(e) || getPGErrorCode(e) === '40P01')) return 'serialization';
+  // A commit cut off without a recorded outcome may have landed, so running the transaction again could apply it twice.
+  if (phase === 'commit' && !options.saveResults && !options.readOnly) return undefined;
+  if (functionRunning && options.mayAbandonFunction) return undefined;
+  if (
+    errors.some(
+      (e) =>
+        retriableSQLState(e) ||
+        lostConnectionMessage(e, options) ||
+        isDriverRetriable(e, options) ||
+        isDriverNetworkFailure(e, options),
+    )
+  ) {
+    return 'connection';
+  }
+  // Generic network failures inside the user function may come from something other than this database.
+  if (phase !== 'body' && errors.some((e) => retriableSQLState(e) || networkFailure(e, options))) return 'connection';
+  return undefined;
+}
+
+// The SQLSTATEs that mean a connection or server condition a rerun can outlast; whole classes also hold deterministic failures, such as 08P01 or 53200.
+const RETRIABLE_SQLSTATES = new Set([
+  '08000', // connection_exception
+  '08001', // sqlclient_unable_to_establish_sqlconnection
+  '08003', // connection_does_not_exist
+  '08004', // sqlserver_rejected_establishment_of_sqlconnection
+  '08006', // connection_failure
+  '40003', // statement_completion_unknown
+  '40P01', // deadlock_detected: the victim's transaction rolled back
+  '53300', // too_many_connections
+  '57P01', // admin_shutdown
+  '57P02', // crash_shutdown
+  '57P03', // cannot_connect_now
+  '57P05', // idle_session_timeout: a pooled connection that sat idle too long
+]);
+
+function retriableSQLState(error: unknown): boolean {
+  for (const e of unwrapErrors(error)) {
+    if (isPgDatabaseError(e) && RETRIABLE_SQLSTATES.has(e.code ?? '')) return true;
+  }
+  return false;
+}
+
+function isConnectionRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  if (isDriverNonRetriable(error, options)) return false;
+  const errors = options.unwrapDriverError ? [error, options.unwrapDriverError(error)] : [error];
+  return errors.some((e) => retriableSQLState(e) || networkFailure(e, options) || isDriverRetriable(e, options));
+}
+
+// Server errors and driver query wrappers can quote the failed statement and its parameters in their messages.
+function messageMayQuoteQuery<Return>(e: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  if (isPgDatabaseError(e) || options.isDriverMessageQuoting?.(e)) return true;
+  return !!options.isDriverQueryError?.(e) && (e as { cause?: unknown }).cause !== undefined;
+}
+
+function lostConnectionMessage<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  for (const e of unwrapErrors(error)) {
+    if (e instanceof Error && !messageMayQuoteQuery(e, options) && messageLooksLikeLostPgConnection(e.message)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function networkFailure<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  for (const e of unwrapErrors(error)) {
+    if (e && typeof e === 'object' && nodeErrnoLooksRetryable(e)) return true;
+    if (messageMayQuoteQuery(e, options)) continue;
+    if (e instanceof Error) {
+      if ((e.stack && messageLooksRetryable(e.stack)) || (e.message && messageLooksRetryable(e.message))) return true;
+    } else if (messageLooksRetryable(String(e))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDriverNetworkFailure<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  const isQueryError = options.isDriverQueryError;
+  if (!isQueryError) return false;
+  for (const e of unwrapErrors(error)) {
+    if (isQueryError(e) && (retriableSQLState(e) || networkFailure(e, options))) return true;
+  }
+  return false;
+}
+
+function isDriverNonRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  const isNonRetriable = options.isDriverNonRetriable;
+  if (!isNonRetriable) return false;
+  for (const e of unwrapErrors(error)) {
+    if (isNonRetriable(e)) return true;
+  }
+  return false;
+}
+
+function isDriverRetriable<Return>(error: unknown, options: DataSourceTransactionOptions<Return>): boolean {
+  const isRetriable = options.isDriverRetriable;
+  if (!isRetriable) return false;
+  for (const e of unwrapErrors(error)) {
+    if (isRetriable(e)) return true;
+  }
+  return false;
+}
+
+// A connection that keeps dying while the function runs is likely killed by the function itself, such as by a query that crashes the server.
+const MAX_FUNCTION_CONNECTION_RETRIES = 10;
+
+/** Run a data source transaction, retrying transient failures instead of recording them as the step's outcome. */
+export async function runDataSourceTransaction<Return>(options: DataSourceTransactionOptions<Return>): Promise<Return> {
+  const { workflowID, stepID, saveResults } = options;
+
+  let serializationWaitMS = 1;
+  const serializationBackoffFactor = 1.5;
+  const maxSerializationWaitMS = 2000;
+
+  // Read per call so the backoff stays tunable.
+  let connectionBackoffSec = dbRetryConfig.initialBackoffSec;
+  let connectionRetries = 0;
+  let functionConnectionRetries = 0;
+
+  const waitToRetry = async (kind: RetryKind, error: unknown) => {
+    if (kind === 'serialization') {
+      DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: serializationWaitMS }, performance.now());
+      await sleepms(serializationWaitMS);
+      serializationWaitMS = Math.min(serializationWaitMS * serializationBackoffFactor, maxSerializationWaitMS);
+      return;
+    }
+    if (workflowID !== undefined) {
+      // Stop retrying for a cancelled workflow; a failed check just leaves the retry to go on.
+      await DBOSExecutor.globalInstance?.systemDatabase.checkIfCanceled(workflowID).catch((e: unknown) => {
+        if (e instanceof DBOSWorkflowCancelledError) throw e;
+      });
+    }
+    connectionRetries++;
+    const waitSec = connectionBackoffSec * (0.5 + Math.random());
+    const where = workflowID !== undefined ? ` in step ${stepID} of workflow ${workflowID}` : '';
+    const message = error instanceof Error ? error.message : String(error);
+    DBOSExecutor.globalInstance?.logger.warn(
+      `Transaction${where} hit a transient database error: ${message}. ` +
+        `Retrying in ${waitSec.toFixed(2)}s (attempt ${connectionRetries})`,
+    );
+    DBOS.span?.addEvent('TXN CONNECTION FAILURE', { retryWaitMillis: waitSec * 1000 }, performance.now());
+    await sleepms(waitSec * 1000);
+    connectionBackoffSec = Math.min(connectionBackoffSec * 2, dbRetryConfig.maxBackoffSec);
+  };
+
+  // For the data source's own bookkeeping queries, which run outside the user's transaction.
+  const retryingConnection = async <T>(operation: () => Promise<T>): Promise<T> => {
+    while (true) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (!isConnectionRetriable(error, options)) throw error;
+        await waitToRetry('connection', error);
+      }
+    }
+  };
+
+  // A duplicate execution won the race, so its recorded outcome is the durable one.
+  const replayConflictingStep = async (): Promise<Return> => {
+    const recorded = await retryingConnection(options.checkExecution);
+    if (recorded === undefined) {
+      throw new DBOSError(
+        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
+      );
+    }
+    return replayRecordedStep<Return>(recorded);
+  };
+
+  while (true) {
+    // Check to see if this transaction has already been executed
+    const recorded = saveResults ? await retryingConnection(options.checkExecution) : undefined;
+    if (recorded) {
+      return replayRecordedStep<Return>(recorded);
+    }
+
+    const progress = { phase: 'start' as TransactionPhase, functionRunning: false, retryForbidden: false };
+    try {
+      return await options.attempt(
+        async (fn) => {
+          progress.phase = 'body';
+          progress.functionRunning = true;
+          const result = await fn().finally(() => {
+            progress.functionRunning = false;
+          });
+          progress.phase = 'commit';
+          return result;
+        },
+        () => {
+          // The attempt ended in a way the outcome checks cannot see, such as user code committing it.
+          progress.retryForbidden = true;
+        },
+      );
+    } catch (error) {
+      if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
+        return await replayConflictingStep();
+      }
+      // The new owner wins; recording an error here would replay it as this step's outcome.
+      if (error instanceof DBOSWorkflowConflictError) throw error;
+
+      let retryKind = progress.retryForbidden
+        ? undefined
+        : transactionRetryKind(error, progress.phase, progress.functionRunning, options);
+      if (retryKind === 'connection' && progress.phase === 'body') {
+        if (functionConnectionRetries >= MAX_FUNCTION_CONNECTION_RETRIES) {
+          const where = workflowID !== undefined ? ` in step ${stepID} of workflow ${workflowID}` : '';
+          DBOSExecutor.globalInstance?.logger.warn(
+            `Transaction${where} lost its connection while running ${functionConnectionRetries + 1} times; not retrying again`,
+          );
+          retryKind = undefined;
+        } else {
+          functionConnectionRetries++;
+        }
+      }
+      if (retryKind !== undefined) {
+        await waitToRetry(retryKind, error);
+        continue;
+      }
+
+      if (saveResults) {
+        try {
+          await retryingConnection(() => options.recordError(SuperJSON.stringify(error)));
+        } catch (recordError) {
+          if (recordError instanceof DBOSStepAlreadyRecordedError) {
+            return await replayConflictingStep();
+          }
+          throw recordError;
+        }
+      }
+      throw error;
+    }
+  }
 }
 
 function createTransactionCompletionTablePG(schemaName: string): string {

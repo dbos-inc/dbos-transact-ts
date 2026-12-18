@@ -2,13 +2,9 @@ import { Client, ClientConfig, Pool, PoolClient, PoolConfig } from 'pg';
 import { DBOS, FunctionName } from '@dbos-inc/dbos-sdk';
 import {
   type DataSourceTransactionHandler,
-  isPGRetriableTransactionError,
-  DBOSError,
   DBOSStepAlreadyRecordedError,
-  DBOSWorkflowConflictError,
   assertStillOwnsWorkflow,
   checkpointWorkflowID,
-  replayRecordedStep,
   registerTransaction,
   runTransaction,
   DBOSDataSource,
@@ -19,12 +15,13 @@ import {
   migrateDataSourcePG,
   verifyDataSourcePG,
   guardDataSourcePoolPG,
+  runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { drizzle, NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { AsyncLocalStorage } from 'async_hooks';
 import { SuperJSON } from 'superjson';
 import { PgTransactionConfig } from 'drizzle-orm/pg-core';
-import { sql } from 'drizzle-orm';
+import { DrizzleQueryError, sql } from 'drizzle-orm';
 
 interface DrizzleLocalCtx {
   client: NodePgDatabase<{ [key: string]: object }>;
@@ -52,6 +49,7 @@ export interface transaction_completion {
 
 interface DrizzleConnection {
   readonly db: NodePgDatabase<{ [key: string]: object }>;
+  readonly pool: Pool;
   end(): Promise<void>;
 }
 
@@ -79,7 +77,7 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       guardDataSourcePoolPG(driver, 'DrizzleDataSource');
     }
     const db = drizzle({ client: driver, schema: this.entities });
-    this.#connection = { db, end: this.#userProvidedPool ? async () => {} : () => driver.end() };
+    this.#connection = { db, pool: driver, end: this.#userProvidedPool ? async () => {} : () => driver.end() };
     await conn?.end();
 
     if (this.options.runMigrations === false) {
@@ -88,7 +86,7 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     }
 
     try {
-      await db.transaction((tx) => migrateDataSourcePG(drizzleExecutor(tx), this.schemaName));
+      await this.#transaction((tx) => migrateDataSourcePG(drizzleExecutor(tx), this.schemaName));
     } catch (err) {
       throw new Error(
         `In initialization of 'DrizzleDataSource' ${this.name}: The '${this.schemaName}' transaction schema could not be migrated: ${(err as Error).message}. This should be added to your database migrations.
@@ -105,6 +103,13 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     await conn?.end();
   }
 
+  get #pool(): Pool {
+    if (!this.#connection) {
+      throw new Error(`DataSource ${this.name} is not initialized.`);
+    }
+    return this.#connection.pool;
+  }
+
   get #drizzle(): NodePgDatabase<{ [key: string]: object }> {
     if (!this.#connection) {
       throw new Error(`DataSource ${this.name} is not initialized.`);
@@ -112,8 +117,26 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     return this.#connection.db;
   }
 
+  // drizzle neither releases a pooled client whose BEGIN failed nor discards one that may still be in a transaction.
+  async #transaction<T>(
+    func: (client: NodePgDatabase<{ [key: string]: object }>) => Promise<T>,
+    config?: PgTransactionConfig,
+  ): Promise<T> {
+    const poolClient = await this.#pool.connect();
+    let inTransaction = false;
+    try {
+      return await drizzle({ client: poolClient, schema: this.entities }).transaction(func, config);
+    } catch (error) {
+      // A timed-out BEGIN can still open a transaction, and a failed ROLLBACK can leave one open.
+      inTransaction = error instanceof DrizzleQueryError && /^(begin\b|rollback$)/i.test(error.query.trim());
+      throw error;
+    } finally {
+      poolClient.release(inTransaction);
+    }
+  }
+
   async deleteCheckpoints(workflowID: string, startStep: number, beforeCommit?: () => Promise<void>): Promise<void> {
-    await this.#drizzle.transaction(async (client) => {
+    await this.#transaction(async (client) => {
       await client.execute(sql`
         DELETE FROM ${sql.identifier(this.schemaName)}.transaction_completion
         WHERE workflow_id = ${checkpointWorkflowID(workflowID)} AND function_num >= ${startStep}`);
@@ -166,21 +189,14 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
       VALUES (${checkpointWorkflowID(workflowID)}, ${stepID}, ${error})
       ON CONFLICT (workflow_id, function_num) DO NOTHING
       RETURNING workflow_id`;
-    const { rows } = await this.#drizzle.execute(statement);
-    if (rows.length === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
-  }
-
-  // A duplicate execution won the race, so its recorded outcome is the durable one.
-  async #replayConflictingStep<Return>(workflowID: string, stepID: number): Promise<Return> {
-    const recorded = await this.#checkExecution(workflowID, stepID);
-    if (recorded === undefined) {
-      throw new DBOSError(
-        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
-      );
-    }
-    return replayRecordedStep<Return>(recorded);
+    await this.#transaction(async (client) => {
+      const { rows } = await client.execute(statement);
+      if (rows.length === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   /* Invoke a transaction function, called by the framework */
@@ -199,72 +215,39 @@ class DrizzleTransactionHandler implements DataSourceTransactionHandler {
     const readOnly = config?.accessMode === 'read only' ? true : false;
     const saveResults = !readOnly && workflowID !== undefined;
 
-    // Retry loop if appropriate
-    let retryWaitMS = 1;
-    const backoffFactor = 1.5;
-    const maxRetryWaitMS = 2000; // Maximum wait 2 seconds.
+    return await runDataSourceTransaction<Return>({
+      workflowID,
+      stepID,
+      saveResults,
+      readOnly,
+      checkExecution: () => this.#checkExecution(workflowID!, stepID!),
+      recordError: (error) => this.#recordError(workflowID!, stepID!, error),
+      attempt: (body) =>
+        this.#transaction(
+          (client) =>
+            body(async () => {
+              // execute user's transaction function
+              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+                return await func.call(target, ...args);
+              });
 
-    while (true) {
-      // Check to see if this tx has already been executed
-      const previousResult = saveResults ? await this.#checkExecution(workflowID, stepID!) : undefined;
-      if (previousResult) {
-        return replayRecordedStep<Return>(previousResult);
-      }
-
-      try {
-        const result = await this.#drizzle.transaction(
-          async (client) => {
-            // execute user's transaction function
-            const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-              return await func.call(target, ...args);
-            });
-
-            // save the output of read/write transactions
-            if (saveResults) {
-              await DrizzleTransactionHandler.#recordOutput(
-                client,
-                workflowID,
-                stepID!,
-                SuperJSON.stringify(result),
-                this.schemaName,
-              );
-            }
-
-            return result;
-          },
-          { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
-        );
-
-        return result;
-      } catch (error) {
-        if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
-          return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-        }
-        // The new owner wins; recording an error here would replay it as this step's outcome.
-        if (error instanceof DBOSWorkflowConflictError) throw error;
-        if (isPGRetriableTransactionError(error)) {
-          DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: retryWaitMS }, performance.now());
-          // Retry serialization failures.
-          await new Promise((resolve) => setTimeout(resolve, retryWaitMS));
-          retryWaitMS = Math.min(retryWaitMS * backoffFactor, maxRetryWaitMS);
-          continue;
-        } else {
-          if (saveResults) {
-            const message = SuperJSON.stringify(error);
-            try {
-              await this.#recordError(workflowID, stepID!, message);
-            } catch (recordError) {
-              if (recordError instanceof DBOSStepAlreadyRecordedError) {
-                return await this.#replayConflictingStep<Return>(workflowID, stepID!);
+              // save the output of read/write transactions
+              if (saveResults) {
+                await DrizzleTransactionHandler.#recordOutput(
+                  client,
+                  workflowID,
+                  stepID!,
+                  SuperJSON.stringify(result),
+                  this.schemaName,
+                );
               }
-              throw recordError;
-            }
-          }
 
-          throw error;
-        }
-      }
-    }
+              return result;
+            }),
+          { accessMode: config?.accessMode, isolationLevel: config?.isolationLevel },
+        ),
+      isDriverQueryError: (error) => error instanceof DrizzleQueryError,
+    });
   }
 }
 

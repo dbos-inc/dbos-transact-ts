@@ -4,13 +4,9 @@ import postgres, { type Sql } from 'postgres';
 import { DBOS, FunctionName } from '@dbos-inc/dbos-sdk';
 import {
   type DataSourceTransactionHandler,
-  isPGRetriableTransactionError,
-  DBOSError,
   DBOSStepAlreadyRecordedError,
-  DBOSWorkflowConflictError,
   assertStillOwnsWorkflow,
   checkpointWorkflowID,
-  replayRecordedStep,
   registerTransaction,
   runTransaction,
   PGIsolationLevel as IsolationLevel,
@@ -22,6 +18,7 @@ import {
   initializeDataSourceSchemaPG,
   migrateDataSourcePG,
   verifyDataSourcePG,
+  runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { SuperJSON } from 'superjson';
@@ -41,6 +38,22 @@ interface PostgresDataSourceContext {
 type Options = postgres.Options<{}>;
 
 const asyncLocalCtx = new AsyncLocalStorage<PostgresDataSourceContext>();
+
+// How long shutdown waits for in-flight queries before closing the connections under them.
+const DESTROY_TIMEOUT_SEC = 5;
+
+// postgres.js codes for a connection that failed or dropped; CONNECTION_ENDED and CONNECTION_DESTROYED mean `sql.end()`.
+const POSTGRES_JS_CONNECTION_LOST = new Set(['CONNECT_TIMEOUT', 'CONNECTION_CLOSED']);
+
+function isPostgresJsConnectionLost(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && POSTGRES_JS_CONNECTION_LOST.has(code);
+}
+
+// postgres.js defines `query` on every error a query rejects with, socket errors included.
+function isPostgresJsQueryError(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'query' in error;
+}
 
 function sqlExecutor(sql: Sql | postgres.TransactionSql): DataSourceSQLExecutor {
   return async (text) => await sql.unsafe(text);
@@ -82,7 +95,8 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
   async destroy(): Promise<void> {
     const db = this.#dbField;
     this.#dbField = undefined;
-    await db?.end();
+    // Bounded, as a query on a connection lost inside `sql.begin` can stay pending and hold `end()` forever.
+    await db?.end({ timeout: DESTROY_TIMEOUT_SEC });
   }
 
   get #db(): Sql {
@@ -136,25 +150,18 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    const rows = await this.#db/*sql*/ `
-      INSERT INTO ${this.#db(this.schemaName)}.transaction_completion (workflow_id, function_num, error)
-      VALUES (${checkpointWorkflowID(workflowID)}, ${stepID}, ${error})
-      ON CONFLICT (workflow_id, function_num) DO NOTHING
-      RETURNING workflow_id`;
-    if (rows.length === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
-    }
-  }
-
-  // A duplicate execution won the race, so its recorded outcome is the durable one.
-  async #replayConflictingStep<Return>(workflowID: string, stepID: number): Promise<Return> {
-    const recorded = await this.#checkExecution(workflowID, stepID);
-    if (recorded === undefined) {
-      throw new DBOSError(
-        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
-      );
-    }
-    return replayRecordedStep<Return>(recorded);
+    await this.#db.begin(async (client) => {
+      const rows = await client/*sql*/ `
+        INSERT INTO ${client(this.schemaName)}.transaction_completion (workflow_id, function_num, error)
+        VALUES (${checkpointWorkflowID(workflowID)}, ${stepID}, ${error})
+        ON CONFLICT (workflow_id, function_num) DO NOTHING
+        RETURNING workflow_id`;
+      if (rows.length === 0) {
+        throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+      }
+      // Holding this step's row, so a later owner's insert waits on our commit.
+      await assertStillOwnsWorkflow(workflowID);
+    });
   }
 
   async invokeTransactionFunction<This, Args extends unknown[], Return>(
@@ -174,68 +181,42 @@ class PostgresTransactionHandler implements DataSourceTransactionHandler {
     const accessMode = config?.readOnly === undefined ? '' : readOnly ? 'READ ONLY' : 'READ WRITE';
     const saveResults = !readOnly && workflowID !== undefined;
 
-    // Retry loop if appropriate
-    let retryWaitMS = 1;
-    const backoffFactor = 1.5;
-    const maxRetryWaitMS = 2000; // Maximum wait 2 seconds.
+    return await runDataSourceTransaction<Return>({
+      workflowID,
+      stepID,
+      saveResults,
+      readOnly,
+      checkExecution: () => this.#checkExecution(workflowID!, stepID!),
+      recordError: (error) => this.#recordError(workflowID!, stepID!, error),
+      attempt: async (body) => {
+        const result = await this.#db.begin<Return>(`${isolationLevel} ${accessMode}`, (client) =>
+          body(async () => {
+            // execute user's transaction function
+            const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+              return await func.call(target, ...args);
+            });
 
-    while (true) {
-      // Check to see if this tx has already been executed
-      const previousResult = saveResults ? await this.#checkExecution(workflowID, stepID!) : undefined;
-      if (previousResult) {
-        return replayRecordedStep<Return>(previousResult);
-      }
-
-      try {
-        const result = await this.#db.begin<Return>(`${isolationLevel} ${accessMode}`, async (client) => {
-          // execute user's transaction function
-          const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-            return await func.call(target, ...args);
-          });
-
-          // save the output of read/write transactions
-          if (saveResults) {
-            await PostgresTransactionHandler.#recordOutput(
-              client,
-              workflowID,
-              stepID!,
-              SuperJSON.stringify(result),
-              this.schemaName,
-            );
-          }
-
-          return result;
-        });
-        return result as Return;
-      } catch (error) {
-        if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
-          return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-        }
-        // The new owner wins; recording an error here would replay it as this step's outcome.
-        if (error instanceof DBOSWorkflowConflictError) throw error;
-        if (isPGRetriableTransactionError(error)) {
-          // 400001 is a serialization failure in PostgreSQL
-          DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: retryWaitMS }, performance.now());
-          await new Promise((resolve) => setTimeout(resolve, retryWaitMS));
-          retryWaitMS = Math.min(retryWaitMS * backoffFactor, maxRetryWaitMS);
-          continue;
-        } else {
-          if (saveResults) {
-            const message = SuperJSON.stringify(error);
-            try {
-              await this.#recordError(workflowID, stepID!, message);
-            } catch (recordError) {
-              if (recordError instanceof DBOSStepAlreadyRecordedError) {
-                return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-              }
-              throw recordError;
+            // save the output of read/write transactions
+            if (saveResults) {
+              await PostgresTransactionHandler.#recordOutput(
+                client,
+                workflowID,
+                stepID!,
+                SuperJSON.stringify(result),
+                this.schemaName,
+              );
             }
-          }
 
-          throw error;
-        }
-      }
-    }
+            return result;
+          }),
+        );
+        return result as Return;
+      },
+      isDriverRetriable: isPostgresJsConnectionLost,
+      isDriverQueryError: isPostgresJsQueryError,
+      // `sql.begin` rejects as soon as its connection closes, without waiting for the user function.
+      mayAbandonFunction: true,
+    });
   }
 }
 

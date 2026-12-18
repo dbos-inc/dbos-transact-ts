@@ -34,7 +34,7 @@
   },
   "peerDependencies": {
     "@dbos-inc/dbos-sdk": "*",
-    "drizzle-orm": "*"
+    "drizzle-orm": ">=0.44.4"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

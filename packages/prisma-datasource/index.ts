@@ -1,13 +1,9 @@
 import { DBOS, FunctionName } from '@dbos-inc/dbos-sdk';
 import {
   type DataSourceTransactionHandler,
-  isPGRetriableTransactionError,
-  DBOSError,
   DBOSStepAlreadyRecordedError,
-  DBOSWorkflowConflictError,
   assertStillOwnsWorkflow,
   checkpointWorkflowID,
-  replayRecordedStep,
   registerTransaction,
   runTransaction,
   DBOSDataSource,
@@ -17,6 +13,7 @@ import {
   initializeDataSourceSchemaPG,
   migrateDataSourcePG,
   verifyDataSourcePG,
+  runDataSourceTransaction,
 } from '@dbos-inc/dbos-sdk/datasource';
 import { AsyncLocalStorage } from 'async_hooks';
 import { SuperJSON } from 'superjson';
@@ -30,6 +27,26 @@ function unwrapPrismaError(error: unknown): unknown {
   }
   const meta = prismaError?.meta;
   return meta && typeof meta === 'object' && 'code' in meta ? meta : error;
+}
+
+// Unreachable server, connect timeout, closed connection, and pool timeout.
+const PRISMA_CONNECTION_ERRORS = new Set(['P1001', 'P1002', 'P1017', 'P2024']);
+
+// Every Prisma client error carries clientVersion, and its message can quote the call's arguments, source lines or row data.
+function isPrismaError(error: unknown): boolean {
+  return error instanceof Error && 'clientVersion' in error;
+}
+
+function isPrismaConnectionError(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+  if (typeof code !== 'string') return false;
+  if (PRISMA_CONNECTION_ERRORS.has(code)) return true;
+  // P2028 also reports an expired transaction, which a slow transaction would only repeat; only a start timeout is retried.
+  return code === 'P2028' && typeof message === 'string' && message.includes('Unable to start a transaction');
+}
+
+function isPrismaTransactionExpired(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'P2028' && !isPrismaConnectionError(error);
 }
 
 type PrismaLike = {
@@ -71,8 +88,8 @@ function prismaExecutor(prisma: PrismaLike): DataSourceSQLExecutor {
   };
 }
 
-// Waiting on a concurrent migrator's lock can outlast Prisma's default interactive-transaction timeout.
-const MIGRATION_TRANSACTION_OPTIONS = { maxWait: 60_000, timeout: 60_000 };
+// Waiting on a concurrent migrator's lock or on the system database can outlast Prisma's default interactive-transaction timeout.
+const LONG_TRANSACTION_OPTIONS = { maxWait: 60_000, timeout: 60_000 };
 
 class PrismaTransactionHandler implements DataSourceTransactionHandler {
   readonly schemaName: string;
@@ -109,7 +126,7 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
     try {
       await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
         (tx) => migrateDataSourcePG(prismaExecutor(tx), this.schemaName),
-        MIGRATION_TRANSACTION_OPTIONS,
+        LONG_TRANSACTION_OPTIONS,
       );
     } catch (err) {
       throw new Error(
@@ -155,29 +172,30 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
   }
 
   async #recordError(workflowID: string, stepID: number, error: string): Promise<void> {
-    // $executeRawUnsafe reports affected rows, so DO NOTHING yields 0 when a duplicate won.
-    const inserted = await this.#prismaDB.$executeRawUnsafe(
-      `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (workflow_id, function_num) DO NOTHING`,
-      checkpointWorkflowID(workflowID),
-      stepID,
-      error,
-    );
-    if (inserted === 0) {
-      throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+    while (true) {
+      try {
+        // $executeRawUnsafe reports affected rows, so DO NOTHING yields 0 when a duplicate won.
+        await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(async (client) => {
+          const inserted = await client.$executeRawUnsafe(
+            `INSERT INTO "${this.schemaName}".transaction_completion (workflow_id, function_num, error)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (workflow_id, function_num) DO NOTHING`,
+            checkpointWorkflowID(workflowID),
+            stepID,
+            error,
+          );
+          if (inserted === 0) {
+            throw new DBOSStepAlreadyRecordedError(workflowID, stepID);
+          }
+          // Holding this step's row, so a later owner's insert waits on our commit.
+          await assertStillOwnsWorkflow(workflowID);
+        }, LONG_TRANSACTION_OPTIONS);
+        return;
+      } catch (e) {
+        // The ownership check retries through a system database outage, which can outlast any timeout; recording again is safe.
+        if (!isPrismaTransactionExpired(e)) throw e;
+      }
     }
-  }
-
-  // A duplicate execution won the race, so its recorded outcome is the durable one.
-  async #replayConflictingStep<Return>(workflowID: string, stepID: number): Promise<Return> {
-    const recorded = await this.#checkExecution(this.#prismaDB, workflowID, stepID);
-    if (recorded === undefined) {
-      throw new DBOSError(
-        `Step ${stepID} of workflow ${workflowID} conflicted with a concurrent execution, but no recorded outcome was found`,
-      );
-    }
-    return replayRecordedStep<Return>(recorded);
   }
 
   static async #recordOutput(
@@ -217,71 +235,44 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
     const readOnly = config?.readOnly ?? false;
     const saveResults = !readOnly && workflowID !== undefined;
 
-    // Retry loop if appropriate
-    let retryWaitMS = 1;
-    const backoffFactor = 1.5;
-    const maxRetryWaitMS = 2000; // Maximum wait 2 seconds.
-
-    while (true) {
-      // Check to see if this tx has already been executed
-      const previousResult = saveResults ? await this.#checkExecution(this.#prismaDB, workflowID, stepID!) : undefined;
-      if (previousResult) {
-        return replayRecordedStep<Return>(previousResult);
-      }
-
-      try {
-        const result = (await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
+    return await runDataSourceTransaction<Return>({
+      workflowID,
+      stepID,
+      saveResults,
+      readOnly,
+      checkExecution: () => this.#checkExecution(this.#prismaDB, workflowID!, stepID!),
+      recordError: (error) => this.#recordError(workflowID!, stepID!, error),
+      attempt: async (body) =>
+        (await (this.#prismaDB as unknown as PrismaLikeTx).$transaction(
           async (client) => {
-            // execute user's transaction function
-            const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
-              return await func.call(target, ...args);
+            // Prisma has no read-only option, and a retried commit relies on a read-only transaction not writing.
+            if (readOnly) await client.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+            return body(async () => {
+              // execute user's transaction function
+              const result = await asyncLocalCtx.run({ client, owner: this }, async () => {
+                return await func.call(target, ...args);
+              });
+
+              // save the output of read/write transactions
+              if (saveResults) {
+                await PrismaTransactionHandler.#recordOutput(
+                  client,
+                  workflowID,
+                  stepID!,
+                  SuperJSON.stringify(result),
+                  this.schemaName,
+                );
+              }
+
+              return result;
             });
-
-            // save the output of read/write transactions
-            if (saveResults) {
-              await PrismaTransactionHandler.#recordOutput(
-                client,
-                workflowID,
-                stepID!,
-                SuperJSON.stringify(result),
-                this.schemaName,
-              );
-            }
-
-            return result;
           },
           { isolationLevel: config?.isolationLevel },
-        )) as Return;
-
-        return result;
-      } catch (error) {
-        if (saveResults && error instanceof DBOSStepAlreadyRecordedError) {
-          return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-        }
-        // The new owner wins; recording an error here would replay it as this step's outcome.
-        if (error instanceof DBOSWorkflowConflictError) throw error;
-        if (isPGRetriableTransactionError(unwrapPrismaError(error))) {
-          DBOS.span?.addEvent('TXN SERIALIZATION FAILURE', { retryWaitMillis: retryWaitMS }, performance.now());
-          await new Promise((resolve) => setTimeout(resolve, retryWaitMS));
-          retryWaitMS = Math.min(retryWaitMS * backoffFactor, maxRetryWaitMS);
-          continue;
-        } else {
-          if (saveResults) {
-            const message = SuperJSON.stringify(error);
-            try {
-              await this.#recordError(workflowID, stepID!, message);
-            } catch (recordError) {
-              if (recordError instanceof DBOSStepAlreadyRecordedError) {
-                return await this.#replayConflictingStep<Return>(workflowID, stepID!);
-              }
-              throw recordError;
-            }
-          }
-
-          throw error;
-        }
-      }
-    }
+        )) as Return,
+      isDriverRetriable: isPrismaConnectionError,
+      isDriverMessageQuoting: isPrismaError,
+      unwrapDriverError: unwrapPrismaError,
+    });
   }
 }
 
@@ -313,7 +304,7 @@ export class PrismaDataSource<PrismaClient> implements DBOSDataSource<Transactio
   ) {
     await (prisma as unknown as PrismaLikeTx).$transaction(
       (tx) => initializeDataSourceSchemaPG(prismaExecutor(tx), schemaName, options.applicationRole),
-      MIGRATION_TRANSACTION_OPTIONS,
+      LONG_TRANSACTION_OPTIONS,
     );
   }
 
