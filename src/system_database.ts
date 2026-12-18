@@ -982,7 +982,7 @@ export function retriablePostgresException(err: unknown): boolean {
   return retriableSQLState(err) || retriableNetworkError(err);
 }
 
-export function retriableSQLState(err: unknown): boolean {
+function retriableSQLState(err: unknown): boolean {
   // Dig into AggregateErrors of various types
   for (const e of unwrapErrors(err)) {
     const anyErr = e as AnyErr;

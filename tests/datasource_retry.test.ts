@@ -234,4 +234,23 @@ describe('runDataSourceTransaction retries', () => {
     await expect(runDataSourceTransaction(ds.options({ saveResults: true }))).resolves.toBe('done');
     expect(ds.attempts).toBe(2);
   });
+
+  test('records SQLSTATEs from the retried classes that a rerun would only hit again', async () => {
+    for (const { at, code } of [
+      { at: 'body', code: '08P01' },
+      { at: 'start', code: '53200' },
+      { at: 'body', code: '57P04' },
+    ] as const) {
+      const ds = new FakeDataSource([{ at, error: pgError(code) }]);
+      await expect(runDataSourceTransaction(ds.options({ saveResults: true }))).rejects.toThrow(`pg error ${code}`);
+      expect(ds.attempts).toBe(1);
+      expect(ds.recorded?.error).toBeDefined();
+    }
+  });
+
+  test('does not retry an ambiguous commit whose outcome is not recorded', async () => {
+    const ds = new FakeDataSource([{ at: 'commit', error: pgError('40003') }]);
+    await expect(runDataSourceTransaction(ds.options({ saveResults: false }))).rejects.toThrow('pg error 40003');
+    expect(ds.attempts).toBe(1);
+  });
 });

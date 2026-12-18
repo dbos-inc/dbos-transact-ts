@@ -395,6 +395,8 @@ export interface DataSourceTransactionOptions<Return> {
   isDriverNonRetriable?: (error: unknown) => boolean;
   /** Whether an error in the chain came from one of the driver's queries, so a network failure in it is the database's; one with a cause is judged by that cause alone. */
   isDriverQueryError?: (error: unknown) => boolean;
+  /** Whether an error's message may quote the query, its arguments or row data, so its text says nothing about the connection. */
+  isDriverMessageQuoting?: (error: unknown) => boolean;
   /** The database error a driver hides outside the cause chain, if any. */
   unwrapDriverError?: (error: unknown) => unknown;
   /** Set when the driver can fail a transaction while its user function still runs, so a retry could overlap it. */
@@ -465,7 +467,7 @@ function isConnectionRetriable<Return>(error: unknown, options: DataSourceTransa
 
 // Server errors and driver query wrappers can quote the failed statement and its parameters in their messages.
 function messageMayQuoteQuery<Return>(e: unknown, options: DataSourceTransactionOptions<Return>): boolean {
-  if (isPgDatabaseError(e)) return true;
+  if (isPgDatabaseError(e) || options.isDriverMessageQuoting?.(e)) return true;
   return !!options.isDriverQueryError?.(e) && (e as { cause?: unknown }).cause !== undefined;
 }
 
@@ -518,6 +520,9 @@ function isDriverRetriable<Return>(error: unknown, options: DataSourceTransactio
   return false;
 }
 
+// A connection that keeps dying while the function runs is likely killed by the function itself, such as by a query that crashes the server.
+const MAX_FUNCTION_CONNECTION_RETRIES = 10;
+
 /** Run a data source transaction, retrying transient failures instead of recording them as the step's outcome. */
 export async function runDataSourceTransaction<Return>(options: DataSourceTransactionOptions<Return>): Promise<Return> {
   const { workflowID, stepID, saveResults } = options;
@@ -529,6 +534,7 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
   // Read per call so the backoff stays tunable.
   let connectionBackoffSec = dbRetryConfig.initialBackoffSec;
   let connectionRetries = 0;
+  let functionConnectionRetries = 0;
 
   const waitToRetry = async (kind: RetryKind, error: unknown) => {
     if (kind === 'serialization') {
@@ -610,9 +616,20 @@ export async function runDataSourceTransaction<Return>(options: DataSourceTransa
       // The new owner wins; recording an error here would replay it as this step's outcome.
       if (error instanceof DBOSWorkflowConflictError) throw error;
 
-      const retryKind = progress.retryForbidden
+      let retryKind = progress.retryForbidden
         ? undefined
         : transactionRetryKind(error, progress.phase, progress.functionRunning, options);
+      if (retryKind === 'connection' && progress.phase === 'body') {
+        if (functionConnectionRetries >= MAX_FUNCTION_CONNECTION_RETRIES) {
+          const where = workflowID !== undefined ? ` in step ${stepID} of workflow ${workflowID}` : '';
+          DBOSExecutor.globalInstance?.logger.warn(
+            `Transaction${where} lost its connection while running ${functionConnectionRetries + 1} times; not retrying again`,
+          );
+          retryKind = undefined;
+        } else {
+          functionConnectionRetries++;
+        }
+      }
       if (retryKind !== undefined) {
         await waitToRetry(retryKind, error);
         continue;

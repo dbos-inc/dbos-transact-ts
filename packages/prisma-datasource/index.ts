@@ -32,6 +32,11 @@ function unwrapPrismaError(error: unknown): unknown {
 // Unreachable server, connect timeout, closed connection, and pool timeout.
 const PRISMA_CONNECTION_ERRORS = new Set(['P1001', 'P1002', 'P1017', 'P2024']);
 
+// Every Prisma client error carries clientVersion, and its message can quote the call's arguments, source lines or row data.
+function isPrismaError(error: unknown): boolean {
+  return error instanceof Error && 'clientVersion' in error;
+}
+
 function isPrismaConnectionError(error: unknown): boolean {
   const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
   if (typeof code !== 'string') return false;
@@ -265,6 +270,7 @@ class PrismaTransactionHandler implements DataSourceTransactionHandler {
           { isolationLevel: config?.isolationLevel },
         )) as Return,
       isDriverRetriable: isPrismaConnectionError,
+      isDriverMessageQuoting: isPrismaError,
       unwrapDriverError: unwrapPrismaError,
     });
   }
