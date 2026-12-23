@@ -330,7 +330,14 @@ function isImpossibleDayOfMonth(days: FieldValue[], months: FieldValue[]) {
   return !months.some((month) => days.some((day) => (day as number) <= MAX_DAYS_IN_MONTH[month as number]));
 }
 
-function validateFields(patterns: string[], executablePatterns: FieldValue[][]) {
+// As in standard cron (and croniter and robfig/cron, which DBOS's Python and Go SDKs use), a day runs when it
+//   matches either day field if both are restricted; a `*` or `?` day field leaves the choice to the other one
+function daysMatchEither(patterns: string[]): boolean {
+  const unrestricted = (field: string) => field === '*' || field === '?';
+  return !unrestricted(patterns[3]) && !unrestricted(patterns[5]);
+}
+
+function validateFields(patterns: string[], executablePatterns: FieldValue[][], dayOr: boolean) {
   if (isInvalidSecond(executablePatterns[0])) throw new Error(`${patterns[0]} is a invalid expression for second`);
 
   if (isInvalidMinute(executablePatterns[1])) throw new Error(`${patterns[1]} is a invalid expression for minute`);
@@ -344,11 +351,12 @@ function validateFields(patterns: string[], executablePatterns: FieldValue[][]) 
 
   if (isInvalidWeekDay(executablePatterns[5])) throw new Error(`${patterns[5]} is a invalid expression for week day`);
 
-  if (isImpossibleDayOfMonth(executablePatterns[3], executablePatterns[4]))
+  // With either day field enough to run, a restricted day of week can still fire in an impossible day-of-month month
+  if (!dayOr && isImpossibleDayOfMonth(executablePatterns[3], executablePatterns[4]))
     throw new Error(`${patterns[3]} ${patterns[4]} is an impossible day of month for the given month`);
 }
 
-function parseCrontab(pattern: string): CronFields {
+function parseCrontab(pattern: string): { fields: CronFields; dayOr: boolean } {
   if (typeof pattern !== 'string') throw new TypeError('pattern must be a string!');
 
   const resolved = resolveNickname(pattern);
@@ -360,9 +368,10 @@ function parseCrontab(pattern: string): CronFields {
   const patterns = raw.length === 5 ? ['0', ...raw] : raw;
   const executablePatterns = convertExpression(resolved);
 
-  validateFields(patterns, executablePatterns);
+  const dayOr = daysMatchEither(patterns);
+  validateFields(patterns, executablePatterns, dayOr);
 
-  return executablePatterns as CronFields;
+  return { fields: executablePatterns as CronFields, dayOr };
 }
 
 /**
@@ -531,10 +540,11 @@ export class TimeMatcher {
   readonly #daysOfMonth: FieldValue[];
   readonly #months: number[];
   readonly #daysOfWeek: FieldValue[];
+  readonly #dayOr: boolean;
   #dayOffsets?: DayOffsets;
 
   constructor(pattern: string, timezone?: string) {
-    const fields = parseCrontab(pattern);
+    const { fields, dayOr } = parseCrontab(pattern);
     // An empty timezone means the process's local timezone
     this.#timezone = timezone || undefined;
     // Fail fast on an invalid timezone
@@ -545,6 +555,7 @@ export class TimeMatcher {
     this.#daysOfMonth = fields[3];
     this.#months = fields[4];
     this.#daysOfWeek = fields[5];
+    this.#dayOr = dayOr;
   }
 
   match(date: Date | number): boolean {
@@ -558,11 +569,10 @@ export class TimeMatcher {
   }
 
   #runsThisDay(year: number, month: number, day: number): boolean {
-    return (
-      this.#months.includes(month) &&
-      matchesDayOfMonth(this.#daysOfMonth, year, month, day) &&
-      matchesDayOfWeek(this.#daysOfWeek, year, month, day)
-    );
+    if (!this.#months.includes(month)) return false;
+    const dayOfMonth = matchesDayOfMonth(this.#daysOfMonth, year, month, day);
+    const dayOfWeek = matchesDayOfWeek(this.#daysOfWeek, year, month, day);
+    return this.#dayOr ? dayOfMonth || dayOfWeek : dayOfMonth && dayOfWeek;
   }
 
   /**

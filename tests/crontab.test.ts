@@ -734,6 +734,34 @@ describe('extended syntax', () => {
     expect(new TimeMatcher('0 0 * * 2#3', 'UTC').match(at('2025-10-14T00:00:00Z'))).toBe(false);
   });
 
+  // Standard cron, croniter (Python SDK) and robfig/cron (Go SDK) all run a day that matches either day field
+  it('should run on either day field when both are restricted', () => {
+    const matcher = new TimeMatcher('0 0 1,15 * 5', 'UTC');
+    // Fri Jan 8 2027 matches only the day of week, Mon Feb 1 2027 only the day of month
+    expect(matcher.match(at('2027-01-08T00:00:00Z'))).toBe(true);
+    expect(matcher.match(at('2027-02-01T00:00:00Z'))).toBe(true);
+    expect(matcher.match(at('2027-01-07T00:00:00Z'))).toBe(false);
+    const fires: string[] = [];
+    for (let t = at('2026-12-31T23:59:59Z'); fires.length < 6; ) {
+      t = matcher.nextWakeupTime(t);
+      fires.push(t.toISOString().slice(0, 10));
+    }
+    expect(fires).toEqual(['2027-01-01', '2027-01-08', '2027-01-15', '2027-01-22', '2027-01-29', '2027-02-01']);
+  });
+
+  it('should need both day fields when either is * or ?', () => {
+    expect(new TimeMatcher('0 0 13 * *', 'UTC').match(at('2027-01-08T00:00:00Z'))).toBe(false);
+    expect(new TimeMatcher('0 0 * * 5', 'UTC').match(at('2027-02-01T00:00:00Z'))).toBe(false);
+    expect(new TimeMatcher('0 0 ? * 5', 'UTC').match(at('2027-01-08T00:00:00Z'))).toBe(true);
+    expect(new TimeMatcher('0 0 13 * ?', 'UTC').match(at('2027-01-08T00:00:00Z'))).toBe(false);
+  });
+
+  it('should accept an impossible day of month when the day of week can still fire', () => {
+    // Every Monday in February, plus a 30th that never comes
+    const matcher = new TimeMatcher('0 0 30 2 1', 'UTC');
+    expect(matcher.nextWakeupTime(at('2027-01-01T00:00:00Z')).toISOString()).toBe('2027-02-01T00:00:00.000Z');
+  });
+
   it('should reject impossible dates and extra fields', () => {
     expect(() => validate('0 0 31 2 *')).toThrow('impossible day of month');
     expect(() => validate('* * * * * * *')).toThrow('expected 5 or 6 fields but got 7');
