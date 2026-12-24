@@ -347,6 +347,20 @@ describeUnlessSharded('workflow-management-cli-tests', () => {
     });
   });
 
+  test('workflow list with limits', async () => {
+    const handle = await DBOS.startWorkflow(TestWorkflows.simpleWorkflow)('limited');
+    await handle.getResult();
+
+    const listCommands = ['workflow list', 'workflow queue list'];
+    for (const command of listCommands) {
+      const none = runCommand(`npx dbos ${command} --limit 0 --sys-db-url "${systemDbUrl}"`);
+      expect(JSON.parse(none)).toEqual([]);
+      expect(() => runCommand(`npx dbos ${command} --limit abc --sys-db-url "${systemDbUrl}"`)).toThrow(
+        "Invalid --limit 'abc': expected a non-negative integer.",
+      );
+    }
+  });
+
   test('workflow list with time filters', async () => {
     const startTime = new Date();
 

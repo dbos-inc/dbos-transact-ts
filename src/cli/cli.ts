@@ -339,7 +339,7 @@ workflowCommands
 
       const input: GetWorkflowsInput = {
         workflowName: options.name,
-        limit: Number(options.limit),
+        limit: parseLimit(options.limit),
         authenticatedUser: options.user,
         startTime: options.startTime,
         endTime: options.endTime,
@@ -491,7 +491,7 @@ queueCommands
       }
 
       const input: GetWorkflowsInput = {
-        limit: Number(options.limit),
+        limit: parseLimit(options.limit),
         startTime: options.startTime,
         endTime: options.endTime,
         status: options.status as GetWorkflowsInput['status'],
@@ -515,6 +515,17 @@ queueCommands
 /////////////
 /* PARSING */
 /////////////
+
+// Reject a bad limit here rather than let it list every workflow or reach SQL as NaN.
+function parseLimit(limit: string | undefined): number | undefined {
+  if (limit === undefined) return undefined;
+  const parsed = Number(limit);
+  if (limit.trim() === '' || !Number.isInteger(parsed) || parsed < 0) {
+    console.error(`Invalid --limit '${limit}': expected a non-negative integer.`);
+    exit(1);
+  }
+  return parsed;
+}
 
 function inspectUnsafeFields<T extends object>(obj: T, fields: (keyof T & string)[]) {
   const result = { ...obj } as Record<string, unknown>;

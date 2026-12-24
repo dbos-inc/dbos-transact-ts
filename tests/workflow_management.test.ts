@@ -241,6 +241,10 @@ describe('workflow-management-tests', () => {
       expect(workflows[i].workflowID).toBe(workflowIDs[i + 10]);
     }
 
+    // Test LIMIT 0 returns nothing, and an omitted limit returns everything
+    expect(await DBOS.listWorkflows({ limit: 0 })).toEqual([]);
+    expect(await DBOS.listWorkflows({ limit: undefined })).toHaveLength(11);
+
     // Test search by workflow ID.
     const wfidInput: GetWorkflowsInput = {
       workflowIDs: [workflowIDs[5], workflowIDs[7]],
@@ -249,6 +253,44 @@ describe('workflow-management-tests', () => {
     expect(workflows.length).toBe(2);
     expect(workflows[0].workflowID).toBe(workflowIDs[5]);
     expect(workflows[1].workflowID).toBe(workflowIDs[7]);
+  });
+
+  test('getworkflows-with-empty-list-filters', async () => {
+    await expect(TestEndpoints.testWorkflow('alice')).resolves.toBe('alice');
+
+    // An empty list counts as unset, whichever filter it is passed to.
+    const emptyFilters: GetWorkflowsInput[] = [
+      { workflowIDs: [] },
+      { workflowName: [] },
+      { status: [] },
+      { authenticatedUser: [] },
+      { applicationVersion: [] },
+      { executorId: [] },
+      { workflow_id_prefix: [] },
+      { queueName: [] },
+      { forkedFrom: [] },
+      { parentWorkflowID: [] },
+      { scheduleName: [] },
+      { objectName: [] },
+      { objectID: [] },
+    ];
+    for (const input of emptyFilters) {
+      expect(await DBOS.listWorkflows(input)).toHaveLength(1);
+    }
+  });
+
+  test('getworkflows-does-not-modify-input', async () => {
+    await expect(TestEndpoints.testWorkflow('alice')).resolves.toBe('alice');
+
+    // The same filters must mean the same thing on the next call.
+    const input: GetWorkflowsInput = { workflowName: 'testWorkflow' };
+    expect(await DBOS.listQueuedWorkflows(input)).toEqual([]);
+    expect(input).toEqual({ workflowName: 'testWorkflow' });
+
+    const workflows = await DBOS.listWorkflows(input);
+    expect(workflows).toHaveLength(1);
+    expect(workflows[0].output).toBe('alice');
+    expect(input).toEqual({ workflowName: 'testWorkflow' });
   });
 
   test('getworkflows-cli', async () => {
