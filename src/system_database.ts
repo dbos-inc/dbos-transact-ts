@@ -5714,23 +5714,24 @@ export class SystemDatabase {
       'object_id',
     ];
 
-    input.loadInput = input.loadInput ?? true;
-    input.loadOutput = input.loadOutput ?? true;
+    // Resolved into locals: the input belongs to the caller, who may reuse it.
+    const loadInput = input.loadInput ?? true;
+    const loadOutput = input.loadOutput ?? true;
     // Only join the payload table the caller actually asked for.
     const payloadColumns: string[] = [];
     const payloadJoins: string[] = [];
-    if (input.loadInput) {
+    if (loadInput) {
       payloadColumns.push('COALESCE(wi.inputs, workflow_status.inputs) AS inputs');
       payloadJoins.push(`LEFT JOIN "${schemaName}".workflow_input wi ON ${this.wfJoin('wi', 'workflow_status')}`);
     }
 
-    if (input.loadOutput) {
+    if (loadOutput) {
       payloadColumns.push('COALESCE(wo.output, workflow_status.output) AS output');
       payloadColumns.push('COALESCE(wo.error, workflow_status.error) AS error');
       payloadJoins.push(`LEFT JOIN "${schemaName}".workflow_output wo ON ${this.wfJoin('wo', 'workflow_status')}`);
     }
 
-    if (input.loadInput || input.loadOutput) {
+    if (loadInput || loadOutput) {
       selectColumns.push('serialization');
     }
     const keyColumns: string[] = [];
@@ -5739,17 +5740,15 @@ export class SystemDatabase {
     const parentKeyColumn = this.keyColumn('workflow_status', 'parent_shard_key');
     if (parentKeyColumn !== undefined) keyColumns.push(`${parentKeyColumn} AS parent_shard_key`);
 
-    input.sortDesc = input.sortDesc ?? false; // By default, sort in ascending order
-
     // Build WHERE clauses
     const whereClauses: string[] = [];
     const params: unknown[] = [];
     let paramCounter = 1;
 
     // Helper: add a filter for a field that may be a single value or an array.
-    // Uses = for a single value, IN (...) for an array.
+    // Uses = for a single value, IN (...) for an array. An empty array counts as unset.
     const addFilter = (column: string, value: string | string[] | undefined) => {
-      if (!value) return;
+      if (!value?.length) return;
       if (Array.isArray(value)) {
         const placeholders = value.map((_, i) => `$${paramCounter + i}`).join(', ');
         whereClauses.push(`${column} IN (${placeholders})`);
@@ -5775,9 +5774,8 @@ export class SystemDatabase {
     addFilter('name', input.workflowName);
     addFilter('queue_name', input.queueName);
     addFilter('schedule_name', input.scheduleName);
-    // An empty list counts as unset.
-    addFilter('object_name', input.objectName?.length ? input.objectName : undefined);
-    addFilter('object_id', input.objectID?.length ? input.objectID : undefined);
+    addFilter('object_name', input.objectName);
+    addFilter('object_id', input.objectID);
 
     // A workflow ID is a global address, so an ID-keyed read is an identity read: it takes an
     // explicit filter but is never defaulted to this one. Otherwise unset scopes to this
@@ -5804,7 +5802,7 @@ export class SystemDatabase {
     }
     paramCounter = params.length + 1;
 
-    if (input.workflow_id_prefix) {
+    if (input.workflow_id_prefix?.length) {
       if (Array.isArray(input.workflow_id_prefix)) {
         const likeClauses = input.workflow_id_prefix.map(
           (_, i) => `workflow_status.workflow_uuid LIKE $${paramCounter + i}`,
@@ -5818,7 +5816,7 @@ export class SystemDatabase {
         paramCounter++;
       }
     }
-    if (input.workflowIDs && !options.keyedIDs) {
+    if (input.workflowIDs?.length && !options.keyedIDs) {
       const placeholders = input.workflowIDs.map((_, i) => `$${paramCounter + i}`).join(', ');
       whereClauses.push(`workflow_status.workflow_uuid IN (${placeholders})`);
       params.push(...input.workflowIDs);
@@ -5894,9 +5892,11 @@ export class SystemDatabase {
     addFilter('executor_id', input.executorId);
 
     const whereClause = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    // By default, sort in ascending order
     const orderClause = `ORDER BY created_at ${input.sortDesc ? 'DESC' : 'ASC'}`;
     let limitClause = '';
-    if (input.limit) {
+    // Zero is a limit too: only an omitted one (null from Conductor) returns every match.
+    if (input.limit !== undefined && input.limit !== null) {
       limitClause = `LIMIT $${paramCounter}`;
       params.push(input.limit);
       paramCounter++;

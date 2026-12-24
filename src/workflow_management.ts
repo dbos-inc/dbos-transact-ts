@@ -15,9 +15,7 @@ export async function listWorkflows(sysdb: SystemDatabase, input: GetWorkflowsIn
 }
 
 export async function listQueuedWorkflows(sysdb: SystemDatabase, input: GetWorkflowsInput) {
-  input.queuesOnly = true;
-  input.loadOutput = false;
-  const workflows = await sysdb.listWorkflows(input);
+  const workflows = await sysdb.listWorkflows({ ...input, queuesOnly: true, loadOutput: false });
   return await Promise.all(workflows.map((wf) => toWorkflowStatus(wf, sysdb.serializer)));
 }
 
