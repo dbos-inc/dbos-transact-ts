@@ -3762,14 +3762,16 @@ export class SystemDatabase {
           ooParams,
         );
 
-        // Copy streams
+        // A rewind can leave writes from different runs interleaved. The step cut can
+        // leave gaps, so number each new stream from zero in its original read order.
         const streamParams = copyParams();
         const streamKeys = keyed(streamParams);
         await client.query(
           `${mappingCTE}
            INSERT INTO "${this.schemaName}".streams
              (${streamKeys.names}workflow_uuid, key, value, serialization, "offset", function_id)
-           SELECT ${streamKeys.exprs}m.fork_id, s.key, s.value, s.serialization, s."offset", s.function_id
+           SELECT ${streamKeys.exprs}m.fork_id, s.key, s.value, s.serialization,
+                  ROW_NUMBER() OVER (PARTITION BY m.fork_id, s.key ORDER BY s."offset") - 1, s.function_id
            FROM mapping m
            JOIN "${this.schemaName}".streams s
              ON ${this.scoped('s', streamParams)} AND s.workflow_uuid = m.orig_id AND s.function_id < m.start_step`,
