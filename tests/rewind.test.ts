@@ -141,6 +141,20 @@ const streamWriter = DBOS.registerWorkflow(
   { name: 'stream_workflow' },
 );
 
+const forkStreamWriter = DBOS.registerWorkflow(
+  async () => {
+    const run = runCount('forkStream');
+    await DBOS.writeStream('out', `first${run}`);
+    await DBOS.writeStream('progress', `start${run}`);
+    await DBOS.writeStream('out', `last${run}`);
+    await DBOS.writeStream('progress', `end${run}`);
+    await DBOS.closeStream('out');
+    await DBOS.closeStream('progress');
+    return run;
+  },
+  { name: 'fork_stream_writer' },
+);
+
 const dbStateWorkflow = DBOS.registerWorkflow(
   async () => {
     const run = runCount('dbstate');
@@ -685,6 +699,29 @@ describe('rewind', () => {
       DBOS.rewindWorkflow<string>(workflowID, { startStep: closeStep + 1 }).then((h) => h.getResult()),
     ).resolves.toBe('run3');
     expect(await streamValues(workflowID, 'out')).toEqual(['v1', 'v2', '__DBOS_STREAM_CLOSED__']);
+  });
+
+  test('forks-of-a-rewound-workflow-have-contiguous-streams', async () => {
+    const handle = await DBOS.startWorkflow(forkStreamWriter)();
+    const id = handle.workflowID;
+    expect(await handle.getResult()).toBe(1);
+    const rewound = await DBOS.rewindWorkflow<number>(id);
+    expect(await rewound.getResult()).toBe(2);
+
+    // Both runs wrote twice to each stream. Cut just before or just after the
+    // second 'out' write. Both forks keep 'progress' offsets 0 and 2 as 0 and 1.
+    const cut = await stepIDOf(id, 'DBOS.writeStream', 2);
+    const forks = [randomUUID(), randomUUID()];
+    await sysdb().bulkForkWorkflows([id, id], forks, [cut, cut + 1]);
+
+    const original = ['first1', 'last1', 'first2', 'last2'];
+    for (const fork of forks) {
+      const run = await DBOS.retrieveWorkflow<number>(fork).getResult();
+      const replayed = ['first1', 'first2', `last${run}`];
+      expect(await collect(DBOS.readStream<string>(fork, 'progress'))).toEqual(['start1', 'start2', `end${run}`]);
+      expect(await collect(DBOS.readStream<string>(fork, 'out'))).toEqual(fork === forks[0] ? replayed : original);
+    }
+    expect(await collect(DBOS.readStream<string>(id, 'out'))).toEqual(original);
   });
 
   //////////////////////////////////////////
