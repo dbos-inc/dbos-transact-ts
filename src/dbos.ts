@@ -99,7 +99,7 @@ import {
   recordDurableObject,
   registeredDurableObjectNames,
 } from './durable_object';
-import { globalParams, INTERNAL_QUEUE_NAME, sleepConfig, sleepms } from './utils';
+import { globalParams, INTERNAL_QUEUE_NAME, sleepConfig, sleepUntil } from './utils';
 import {
   DBOSJSON,
   type DBOSSerializer,
@@ -1867,18 +1867,12 @@ export class DBOS {
       const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
       if (options?.suspend) {
         const remainingMS = await requireSuspendMode('sleep').sleepSuspend(DBOS.workflowID!, functionID, durationMS);
-        const endTime = Date.now() + remainingMS;
-        while (Date.now() < endTime) {
-          await sleepms(Math.min(endTime - Date.now(), sleepConfig.maxTimeoutMS));
-        }
+        await sleepUntil(Date.now() + remainingMS);
         return await sysdb.checkIfCanceled(DBOS.workflowID!);
       }
       return await sysdb.durableSleepms(DBOS.workflowID!, functionID, durationMS);
     }
-    const endTime = Date.now() + durationMS;
-    while (Date.now() < endTime) {
-      await sleepms(Math.min(endTime - Date.now(), sleepConfig.maxTimeoutMS));
-    }
+    await sleepUntil(Date.now() + durationMS);
   }
   /** @see sleepms */
   static async sleepSeconds(durationSec: number, options?: SleepOptions): Promise<void> {

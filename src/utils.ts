@@ -55,9 +55,21 @@ export const globalParams = {
 export const sleepms = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Node.js setTimeout uses a 32-bit signed integer for the delay, so the max is 2^31 - 1 ms (~24.8 days).
+// On Linux, Node.js timers pause while the machine is suspended, so long sleeps wait in short
+// chunks (at most maxSleepIntervalMS) to re-check Date.now() soon after the machine wakes.
 export const sleepConfig = {
   maxTimeoutMS: 2_147_483_647,
+  maxSleepIntervalMS: 5_000,
 };
+
+export async function sleepUntil(endTimeMS: number): Promise<void> {
+  let remainingMS = endTimeMS - Date.now();
+  while (remainingMS > 0) {
+    const maxChunkMS = Math.min(sleepConfig.maxTimeoutMS, sleepConfig.maxSleepIntervalMS);
+    await sleepms(Math.min(remainingMS, maxChunkMS));
+    remainingMS = endTimeMS - Date.now();
+  }
+}
 
 // Backoff, in seconds, for retrying system database operations after a lost connection.
 export const dbRetryConfig = {
