@@ -47,8 +47,8 @@ import {
   INTERNAL_QUEUE_NAME,
   interruptibleSleep,
   Semaphore,
-  sleepConfig,
   sleepms,
+  sleepUntil,
 } from './utils';
 import { GlobalLogger } from './telemetry/logs';
 import { currentDbRetryAbortSignal, currentOwnerXid, getCurrentContextStore, requireOwnerXid } from './context';
@@ -4181,9 +4181,7 @@ export class SystemDatabase {
   async durableSleepms(workflowID: string, functionID: number, durationMS: number): Promise<void> {
     const endTime = await this.durableSleepInternal(workflowID, functionID, durationMS, true);
 
-    while (Date.now() < endTime) {
-      await sleepms(Math.min(endTime - Date.now(), sleepConfig.maxTimeoutMS));
-    }
+    await sleepUntil(endTime);
 
     await this.checkIfCanceled(workflowID);
   }

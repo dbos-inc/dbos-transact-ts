@@ -1,4 +1,4 @@
-import { interruptibleSleep, Semaphore } from '../src/utils';
+import { interruptibleSleep, Semaphore, sleepConfig, sleepUntil } from '../src/utils';
 
 describe('interruptibleSleep', () => {
   it('resolves after the timeout when the signal is never aborted', async () => {
@@ -109,5 +109,62 @@ describe('Semaphore', () => {
     sem.release(); // wake the queue
     await Promise.all(waiters);
     expect(order).toEqual([1, 2, 3]);
+  });
+});
+
+describe('sleepUntil', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('caps each timer to maxSleepIntervalMS and finishes promptly when wall clock advances past the deadline', async () => {
+    jest.useFakeTimers({ now: 1_000_000 });
+    const spy = jest.spyOn(globalThis, 'setTimeout');
+    const saved = sleepConfig.maxSleepIntervalMS;
+    sleepConfig.maxSleepIntervalMS = 5_000;
+    try {
+      const done = sleepUntil(Date.now() + 3_600_000);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]?.[1]).toBe(5_000);
+
+      // Simulate a 2-hour suspend where timers paused and only 5s of timer time elapsed on wake.
+      jest.setSystemTime(1_000_000 + 7_200_000);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await done;
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      sleepConfig.maxSleepIntervalMS = saved;
+      spy.mockRestore();
+    }
+  });
+
+  it('respects a reduced maxTimeoutMS smaller than maxSleepIntervalMS', async () => {
+    jest.useFakeTimers({ now: 1_000_000 });
+    const spy = jest.spyOn(globalThis, 'setTimeout');
+    const savedMax = sleepConfig.maxTimeoutMS;
+    sleepConfig.maxTimeoutMS = 100;
+    try {
+      const done = sleepUntil(Date.now() + 250);
+      await jest.advanceTimersByTimeAsync(100);
+      await jest.advanceTimersByTimeAsync(100);
+      await jest.advanceTimersByTimeAsync(50);
+      await done;
+      expect(spy.mock.calls.map((c) => c[1])).toEqual([100, 100, 50]);
+    } finally {
+      sleepConfig.maxTimeoutMS = savedMax;
+      spy.mockRestore();
+    }
+  });
+
+  it('does not schedule a timer when the deadline has already passed', async () => {
+    jest.useFakeTimers({ now: 1_000_000 });
+    const spy = jest.spyOn(globalThis, 'setTimeout');
+    try {
+      await sleepUntil(1_000_000);
+      await sleepUntil(999_999);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
