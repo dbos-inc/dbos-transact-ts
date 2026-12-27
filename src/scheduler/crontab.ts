@@ -124,22 +124,27 @@ function convertAsterisksToRanges(expressions: string[]) {
 // Only whole `n-n` or `n-n/step` tokens are expanded; malformed ones are left for validation to reject
 const rangeRegEx = /^(\d+)-(\d+)(?:\/(\d+))?$/;
 
-const FIELD_BOUNDS = [
+type FieldBounds = { min: number; max: number; maxInput?: number };
+
+const FIELD_BOUNDS: FieldBounds[] = [
   { min: 0, max: 59 },
   { min: 0, max: 59 },
   { min: 0, max: 23 },
   { min: 1, max: 31 },
   { min: 1, max: 12 },
-  { min: 0, max: 6 },
+  { min: 0, max: 6, maxInput: 7 }, // Sunday is also 7, but inverted ranges wrap after 6.
 ];
 
-function expandRange(initTxt: string, endTxt: string, stepTxt: string, bounds: { min: number; max: number }) {
+function expandRange(initTxt: string, endTxt: string, stepTxt: string, bounds: FieldBounds) {
   const step = parseInt(stepTxt, 10);
   // A non-positive step would never terminate; leave the token for validation to reject.
   if (!(step >= 1)) return `${initTxt}-${endTxt}/${stepTxt}`;
 
   const first = parseInt(initTxt, 10);
   const last = parseInt(endTxt, 10);
+  // A step can skip an invalid end, and wrapping can hide an invalid start.
+  const { min, max, maxInput = max } = bounds;
+  if (first < min || first > maxInput || last < min || last > maxInput) return `${initTxt}-${endTxt}`;
 
   const numbers: number[] = [];
   if (first <= last) {
@@ -150,7 +155,6 @@ function expandRange(initTxt: string, endTxt: string, stepTxt: string, bounds: {
   }
 
   // An inverted range wraps through the field's upper bound (e.g. hours `22-2` -> 22,23,0,1,2)
-  const { min, max } = bounds;
   const size = max - min + 1;
   const span = (((last - first) % size) + size) % size;
   for (let offset = 0; offset <= span; offset += step) {
@@ -161,7 +165,7 @@ function expandRange(initTxt: string, endTxt: string, stepTxt: string, bounds: {
   return numbers.join();
 }
 
-function convertRange(expression: string, bounds: { min: number; max: number }) {
+function convertRange(expression: string, bounds: FieldBounds) {
   return expression
     .split(',')
     .map((token) => {
