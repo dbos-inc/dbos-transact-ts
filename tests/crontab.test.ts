@@ -147,6 +147,22 @@ describe('week-day-names-conversion', () => {
 /////////////
 
 describe('pattern-validation', () => {
+  test.each([
+    { pattern: '0-60/7 * * * * *', field: 'second' },
+    { pattern: '5,10-60/7 * * * *', field: 'minute' },
+    { pattern: '0 24-2 * * *', field: 'hour' },
+    { pattern: '0 0 28-0 * *', field: 'day of month' },
+    { pattern: '0 0 * 1-13/5 *', field: 'month' },
+    { pattern: '0 0 * * 8-2', field: 'week day' },
+  ])('should reject an out-of-bounds $field range in $pattern', ({ pattern, field }) => {
+    expect(() => validate(pattern)).toThrow(`invalid expression for ${field}`);
+  });
+
+  it('should accept wrapped hours and stepped ranges ending on Sunday', () => {
+    expect(() => validate('0 22-2 * * 5-7/2')).not.toThrow();
+    expect(conversion('0 22-2 * * 5-7/2').split(' ')[5]).toBe('5,0');
+  });
+
   describe('validate day of month', () => {
     it('should fail with invalid day of month', () => {
       expect(() => {
