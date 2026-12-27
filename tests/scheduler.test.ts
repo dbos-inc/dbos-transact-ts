@@ -1349,12 +1349,12 @@ describe('dynamic-scheduler-tests', () => {
       scheduleName: 'backfill-restart',
       workflowFn: regAutoBackfillWf,
       schedule: '0 * * * *',
-      options: { automaticBackfill: true },
+      options: { cronTimezone: 'UTC', automaticBackfill: true },
     });
 
     // Set lastFiredAt to 3 hours ago, simulating that the scheduler was down
     const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
-    threeHoursAgo.setMinutes(0, 0, 0);
+    threeHoursAgo.setUTCMinutes(0, 0, 0);
     await DBOSExecutor.globalInstance!.systemDatabase.updateLastFiredAt(
       'backfill-restart',
       threeHoursAgo.toISOString(),
