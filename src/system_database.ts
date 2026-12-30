@@ -583,10 +583,10 @@ async function connectToSystemDatabase(sysDbUrl: string, logger: GlobalLogger, c
   return sysClient;
 }
 
-async function releaseSystemDatabaseClient(client: ClientBase, customPool?: Pool): Promise<void> {
+async function releaseSystemDatabaseClient(client: ClientBase, customPool?: Pool, discard = false): Promise<void> {
   try {
     if (customPool) {
-      (client as PoolClient).release();
+      (client as PoolClient).release(discard);
     } else {
       await (client as Client).end();
     }
@@ -616,6 +616,7 @@ export async function ensureSystemDatabase(
   }
   const client = await connectToSystemDatabase(sysDbUrl, logger, customPool);
 
+  let discard = false;
   try {
     await refuseShardedSchema(client, schemaName);
     const isCockroach = await isCockroachDB(client);
@@ -623,8 +624,12 @@ export async function ensureSystemDatabase(
       onWarn: (e: string) => logger.info(e),
       isCockroach,
     });
+  } catch (err) {
+    // A failed migration may have been unable to release its session lock.
+    discard = true;
+    throw err;
   } finally {
-    await releaseSystemDatabaseClient(client, customPool);
+    await releaseSystemDatabaseClient(client, customPool, discard);
   }
 }
 
