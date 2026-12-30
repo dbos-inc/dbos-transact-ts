@@ -77,6 +77,62 @@ describeUnlessSharded('sysdb migration runner', () => {
     await client.end();
   });
 
+  test('serializes concurrent migrations on independent PostgreSQL sessions', async () => {
+    const migrations = allMigrations(TEST_SCHEMA, { useListenNotify: false });
+    const peers = await Promise.all(Array.from({ length: 5 }, () => getClient()));
+    try {
+      const results = await Promise.allSettled(
+        [client, ...peers].map((peer) => runSysMigrationsPg(peer, migrations, TEST_SCHEMA, { onWarn: () => {} })),
+      );
+      expect(results.filter((result) => result.status === 'rejected')).toEqual([]);
+      const applied = results.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+      expect(applied.filter((result) => result.appliedCount > 0)).toHaveLength(1);
+      expect(applied.every((result) => result.toVersion === migrations.length)).toBe(true);
+      const versions = await client.query(`SELECT version FROM "${TEST_SCHEMA}"."dbos_migrations"`);
+      expect(versions.rows).toEqual([{ version: String(migrations.length) }]);
+    } finally {
+      await Promise.all(peers.map((peer) => peer.end()));
+    }
+  });
+
+  test('waits for the cross-SDK lock before migrating but not when already current', async () => {
+    const migrations = allMigrations(TEST_SCHEMA, { useListenNotify: false });
+    const peer = await getClient();
+    // This is the advisory lock key used by the Python SDK, not a TS-specific lock.
+    const lockId = 1234567890;
+    try {
+      await peer.query('SELECT pg_advisory_lock($1)', [lockId]);
+      const pending = runSysMigrationsPg(client, migrations, TEST_SCHEMA, { onWarn: () => {} });
+      try {
+        const result = await Promise.race([
+          pending,
+          new Promise((resolve) => setTimeout(() => resolve('waiting'), 200)),
+        ]);
+        expect(result).toBe('waiting');
+        expect(await getCurrentSysDBVersion(peer, TEST_SCHEMA)).toBe(0);
+      } finally {
+        await peer.query('SELECT pg_advisory_unlock($1)', [lockId]);
+        await pending;
+      }
+      expect(await getCurrentSysDBVersion(peer, TEST_SCHEMA)).toBe(migrations.length);
+
+      await peer.query('SELECT pg_advisory_lock($1)', [lockId]);
+      const current = runSysMigrationsPg(client, migrations, TEST_SCHEMA, { onWarn: () => {} });
+      try {
+        const result = await Promise.race([
+          current,
+          new Promise((resolve) => setTimeout(() => resolve('waiting'), 1000)),
+        ]);
+        expect(result).toEqual({ fromVersion: migrations.length, toVersion: migrations.length, appliedCount: 0 });
+      } finally {
+        await peer.query('SELECT pg_advisory_unlock($1)', [lockId]);
+        await current;
+      }
+    } finally {
+      await peer.end();
+    }
+  });
+
   test('idempotent re-run of full migration list', async () => {
     const migrations = allMigrations(TEST_SCHEMA, { useListenNotify: false });
 
@@ -251,6 +307,15 @@ describeUnlessSharded('sysdb migration runner', () => {
     await expect(runSysMigrationsPg(client, failing, TEST_SCHEMA, { onWarn: () => {} })).rejects.toBeDefined();
     expect(await tableExists(client, 't_shared')).toBe(false);
     expect(await getCurrentSysDBVersion(client, TEST_SCHEMA)).toBe(2);
+
+    // The failed migration must not strand the session-level lock on a live client.
+    const peer = await getClient();
+    try {
+      const lock = await peer.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [1234567890]);
+      expect(lock.rows[0].locked).toBe(true);
+    } finally {
+      await peer.end();
+    }
   });
 
   // No "already applied" tolerance above the base: every SDK must reach the same verdict on a shared migration.

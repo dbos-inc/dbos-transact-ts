@@ -1,4 +1,6 @@
 import type { ClientBase } from 'pg';
+import { DBOSInitializationError } from '../error';
+import { sleepms } from '../utils';
 
 /**
  * From this index on, every SDK defines the same migration at the same index and runs it
@@ -149,6 +151,28 @@ async function bumpMigrationVersion(client: ClientBase, schemaName: string, vers
   }
 }
 
+// Use the same database-wide lock as the Python and Java SDKs. A session lock is
+// required because online migrations run outside transactions.
+const MIGRATION_LOCK_ID = 1234567890;
+const MIGRATION_LOCK_TIMEOUT_MS = 30_000;
+
+async function acquireMigrationLock(client: ClientBase): Promise<void> {
+  const deadline = performance.now() + MIGRATION_LOCK_TIMEOUT_MS;
+  while (true) {
+    const result = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+      MIGRATION_LOCK_ID,
+    ]);
+    if (result.rows[0].locked) return;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new DBOSInitializationError(
+        'Could not acquire migration advisory lock within 30s. Another process may be migrating the system database; retry once it finishes.',
+      );
+    }
+    await sleepms(Math.min(1000, remaining));
+  }
+}
+
 /**
  * Apply all migrations greater than the current DB version.
  * - Reads current version (0 if table missing/empty)
@@ -172,10 +196,33 @@ export async function runSysMigrationsPg(
   const current = await getCurrentSysDBVersion(client, schemaName);
   const maxKnown = allMigrations.length;
 
-  if (current > maxKnown) {
+  if (current >= maxKnown) {
     return { fromVersion: current, toVersion: current, appliedCount: 0 };
   }
 
+  if (isCockroach) {
+    return applyMigrations(client, allMigrations, schemaName, current, onWarn, isCockroach);
+  }
+
+  await acquireMigrationLock(client);
+  try {
+    // Another process may have advanced the version while this session waited.
+    const lockedVersion = await getCurrentSysDBVersion(client, schemaName);
+    return await applyMigrations(client, allMigrations, schemaName, lockedVersion, onWarn, isCockroach);
+  } finally {
+    await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_ID]);
+  }
+}
+
+async function applyMigrations(
+  client: ClientBase,
+  allMigrations: ReadonlyArray<DBMigration>,
+  schemaName: string,
+  current: number,
+  onWarn: NonNullable<PgMigratorOptions['onWarn']>,
+  isCockroach: boolean,
+): Promise<{ fromVersion: number; toVersion: number; appliedCount: number }> {
+  const maxKnown = allMigrations.length;
   let applied = 0;
   let lastAppliedVersion = current;
   let loggedInfo = false;
