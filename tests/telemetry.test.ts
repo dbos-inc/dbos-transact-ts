@@ -7,7 +7,12 @@ import { AddressInfo } from 'net';
 import http from 'http';
 import { globalParams } from '../src/utils';
 import { randomUUID } from 'node:crypto';
-import { generateDBOSTestConfig, reexecuteWorkflowById, setUpDBOSTestSysDb } from './helpers';
+import { translateDbosConfig } from '../src/config';
+import type { DBOSLocalCtx } from '../src/context';
+import { DBOSExecutor } from '../src/dbos-executor';
+import { DBOSWorkflowCancelledError, DBOSWorkflowConflictError } from '../src/error';
+import type { DBOSSerializer } from '../src/serialization';
+import { Event, generateDBOSTestConfig, reexecuteWorkflowById, setUpDBOSTestSysDb } from './helpers';
 
 async function tracedStep() {
   return Promise.resolve();
@@ -356,5 +361,220 @@ describe('durable-retry-attempt-spans', () => {
     // Each retried attempt's span fails with its own error; the last one succeeds.
     expect(spans.map((s) => s.status.code)).toEqual([SpanStatusCode.ERROR, SpanStatusCode.ERROR, SpanStatusCode.OK]);
     expect(spans.slice(0, 2).map((s) => s.status.message)).toEqual(['fail 1', 'fail 2']);
+  });
+});
+
+const gatedCancelControls = new Map<string, { started: Event; release: Event }>();
+const gatedCancelWorkflow = DBOS.registerWorkflow(
+  async (controlID: string) => {
+    const ctrl = gatedCancelControls.get(controlID)!;
+    return await DBOS.runStep(
+      async () => {
+        ctrl.started.set();
+        await ctrl.release.wait();
+        return 'ok';
+      },
+      { name: 'gatedCancelStep' },
+    );
+  },
+  { name: 'gatedCancelWorkflow' },
+);
+
+describe('step-span-ended-on-outcome-failure', () => {
+  describe('workflow cancelled while step runs', () => {
+    const memoryExporter = new InMemorySpanExporter();
+    const startedSpans: ReadableSpan[] = [];
+    const startTracker: SpanProcessor = {
+      onStart: (span) => void startedSpans.push(span),
+      onEnd: () => {},
+      forceFlush: () => Promise.resolve(),
+      shutdown: () => Promise.resolve(),
+    };
+
+    beforeAll(async () => {
+      const provider = new NodeTracerProvider({
+        spanProcessors: [startTracker, new SimpleSpanProcessor(memoryExporter)],
+      });
+      provider.register();
+      const config = { ...generateDBOSTestConfig(), tracingEnabled: true };
+      await setUpDBOSTestSysDb(config);
+      DBOS.setConfig(config);
+      await DBOS.launch();
+    });
+
+    afterAll(async () => {
+      await DBOS.shutdown();
+      trace.disable();
+      context.disable();
+    });
+
+    test('ends step span with ERROR when workflow is cancelled during step execution', async () => {
+      memoryExporter.reset();
+      startedSpans.length = 0;
+
+      const controlID = randomUUID();
+      const ctrl = { started: new Event(), release: new Event() };
+      gatedCancelControls.set(controlID, ctrl);
+      try {
+        const handle = await DBOS.startWorkflow(gatedCancelWorkflow)(controlID);
+        await ctrl.started.wait();
+        await DBOS.cancelWorkflow(handle.workflowID);
+        ctrl.release.set();
+        await expect(handle.getResult()).rejects.toThrow(DBOSWorkflowCancelledError);
+
+        const started = startedSpans.filter(
+          (s) => s.attributes['operationUUID'] === handle.workflowID && s.name === 'gatedCancelStep',
+        );
+        const finished = memoryExporter
+          .getFinishedSpans()
+          .filter((s) => s.attributes['operationUUID'] === handle.workflowID && s.name === 'gatedCancelStep');
+        expect(started).toHaveLength(1);
+        expect(finished).toHaveLength(1);
+        expect(finished[0].status.code).toBe(SpanStatusCode.ERROR);
+        expect(finished[0].status.message).toContain('no longer owned by this execution');
+      } finally {
+        ctrl.release.set();
+        gatedCancelControls.delete(controlID);
+      }
+    });
+  });
+
+  describe('post-execution failure paths', () => {
+    const memoryExporter = new InMemorySpanExporter();
+    let prevTracingEnabled: boolean;
+    let prevExecutor: DBOSExecutor | undefined;
+
+    beforeAll(() => {
+      prevTracingEnabled = globalParams.tracingEnabled;
+      prevExecutor = DBOSExecutor.globalInstance;
+      const provider = new NodeTracerProvider({
+        spanProcessors: [new SimpleSpanProcessor(memoryExporter)],
+      });
+      provider.register();
+      globalParams.tracingEnabled = true;
+    });
+
+    afterAll(() => {
+      globalParams.tracingEnabled = prevTracingEnabled;
+      DBOSExecutor.globalInstance = prevExecutor;
+      trace.disable();
+      context.disable();
+    });
+
+    async function runWithFailingOutcome(opts: {
+      stepFn: () => Promise<string>;
+      recordFailure?: () => Promise<void>;
+      serializer?: DBOSSerializer;
+    }) {
+      memoryExporter.reset();
+      const executor = new DBOSExecutor(
+        translateDbosConfig({
+          name: 'step-span-outcome-failure',
+          serializer: opts.serializer,
+          useListenNotify: false,
+        }),
+      );
+      jest.spyOn(executor.systemDatabase, 'getOperationResultAndThrowIfCancelled').mockResolvedValue(undefined);
+      jest.spyOn(executor.systemDatabase, 'watchForCancellation').mockReturnValue({
+        signal: new AbortController().signal,
+        cancelled: false,
+        release: () => {},
+      });
+      jest
+        .spyOn(executor.systemDatabase, 'recordOperationResult')
+        .mockImplementation(() => (opts.recordFailure ? opts.recordFailure() : Promise.resolve()));
+
+      const wfid = randomUUID();
+      const lctx: DBOSLocalCtx = { workflowId: wfid, ownerXid: 'owner-1' };
+      try {
+        await executor.callStepFunctionAt(0, lctx, opts.stepFn, 'testStep', { retriesAllowed: false }, null);
+        throw new Error('Expected callStepFunctionAt to reject');
+      } finally {
+        await executor.destroy();
+      }
+    }
+
+    test('ends step span with ERROR when recording step output fails', async () => {
+      const conflict = new DBOSWorkflowConflictError('wf-1');
+      await expect(
+        runWithFailingOutcome({
+          stepFn: () => Promise.resolve('ok'),
+          recordFailure: () => Promise.reject(conflict),
+        }),
+      ).rejects.toThrow(DBOSWorkflowConflictError);
+
+      const spans = memoryExporter.getFinishedSpans().filter((s) => s.name === 'testStep');
+      expect(spans).toHaveLength(1);
+      expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(spans[0].status.message).toContain(conflict.message);
+    });
+
+    test('ends step span with ERROR when recording step error fails', async () => {
+      const conflict = new DBOSWorkflowConflictError('wf-2');
+      await expect(
+        runWithFailingOutcome({
+          stepFn: () => Promise.reject(new Error('step boom')),
+          recordFailure: () => Promise.reject(conflict),
+        }),
+      ).rejects.toThrow(DBOSWorkflowConflictError);
+
+      const spans = memoryExporter.getFinishedSpans().filter((s) => s.name === 'testStep');
+      expect(spans).toHaveLength(1);
+      expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(spans[0].status.message).toContain(conflict.message);
+    });
+
+    function throwingSerializer(name: string, message: string): DBOSSerializer {
+      return {
+        name: () => name,
+        stringify: () => {
+          throw new Error(message);
+        },
+        parse: (text) => JSON.parse(text ?? 'null') as unknown,
+      };
+    }
+
+    test('ends step span with ERROR when serializing step output throws', async () => {
+      await expect(
+        runWithFailingOutcome({
+          stepFn: () => Promise.resolve('ok'),
+          serializer: throwingSerializer('throwing-output-serializer', 'output serialize boom'),
+        }),
+      ).rejects.toThrow('output serialize boom');
+
+      const spans = memoryExporter.getFinishedSpans().filter((s) => s.name === 'testStep');
+      expect(spans).toHaveLength(1);
+      expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(spans[0].status.message).toBe('output serialize boom');
+    });
+
+    test('ends step span with ERROR when serializing step error throws', async () => {
+      await expect(
+        runWithFailingOutcome({
+          stepFn: () => Promise.reject(new Error('step boom')),
+          serializer: throwingSerializer('throwing-error-serializer', 'error serialize boom'),
+        }),
+      ).rejects.toThrow('error serialize boom');
+
+      const spans = memoryExporter.getFinishedSpans().filter((s) => s.name === 'testStep');
+      expect(spans).toHaveLength(1);
+      expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(spans[0].status.message).toBe('error serialize boom');
+    });
+
+    test('ends step span with ERROR on non-Error rejection', async () => {
+      await expect(
+        runWithFailingOutcome({
+          stepFn: () => Promise.resolve('ok'),
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          recordFailure: () => Promise.reject(undefined),
+        }),
+      ).rejects.toBeUndefined();
+
+      const spans = memoryExporter.getFinishedSpans().filter((s) => s.name === 'testStep');
+      expect(spans).toHaveLength(1);
+      expect(spans[0].status.code).toBe(SpanStatusCode.ERROR);
+      expect(spans[0].status.message).toBe('undefined');
+    });
   });
 });
