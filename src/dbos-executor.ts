@@ -1132,157 +1132,152 @@ export class DBOSExecutor {
       timeoutMS: stepConfig.timeoutMS,
     });
 
-    // For errors that propagate without being recorded as the step's outcome (e.g. workflow cancellation):
-    // mark the span failed and end it before rethrowing.
-    const endSpanAndRethrow = (e: unknown): never => {
-      span.setStatus({ code: SpanStatusCode.ERROR, message: (e as Error).message });
-      this.tracer.endSpan(span);
-      throw e;
-    };
-
-    // Check if this execution previously happened, returning its original result if it did.
-    const checkr = await this.systemDatabase
-      .getOperationResultAndThrowIfCancelled(wfid, funcID)
-      .catch(endSpanAndRethrow);
-    if (checkr) {
-      if (checkr.functionName !== stepFnName) {
-        endSpanAndRethrow(new DBOSUnexpectedStepError(wfid, funcID, stepFnName, checkr.functionName ?? '?'));
-      }
-      const check = await DBOSExecutor.reviveResultOrError<R>(checkr, this.serializer).catch(endSpanAndRethrow);
-      span.setAttribute('cached', true);
-      span.setStatus({ code: SpanStatusCode.OK });
-      this.tracer.endSpan(span);
-      return check;
-    }
-
-    const maxAttempts = stepConfig.maxAttempts ?? 3;
-    const timeoutMS = stepConfig.timeoutMS;
-    let cancelWatch = this.systemDatabase.watchForCancellation(wfid);
-
-    // An attempt that fails after the cancel signal fired ends the workflow, unless a resume has since reversed the cancel.
-    const rethrowIfCancelled = async () => {
-      if (cancelWatch.cancelled) await this.systemDatabase.checkIfCanceled(wfid).catch(endSpanAndRethrow);
-    };
-
-    // Run a single attempt of the step function.
-    const invokeStepAttempt = (attemptNum: number | undefined): Promise<R> =>
-      this.#invokeStepAttempt(span, lctx, funcID, stepFn, stepFnName, clsInst, args, timeoutMS, {
-        maxAttempts,
-        currentAttempt: attemptNum,
-        getCancelSignal: () => cancelWatch.signal,
-      });
-
-    // Execute the step function.  If it throws an exception, retry with exponential backoff.
-    // After reaching the maximum number of retries, throw an DBOSError.
-    let result: R | DBOSNull = dbosNull;
-    let err: Error | DBOSNull = dbosNull;
-    const errors: Error[] = [];
     try {
-      if (stepConfig.retriesAllowed) {
-        let attemptNum = 0;
-        const intervalSeconds: number = stepConfig.intervalSeconds ?? 1;
-        const backoffRate = stepConfig.backoffRate ?? 2;
-        const maxIntervalSeconds = stepConfig.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
-        this.#warnIfIntervalOverCap(stepConfig);
-        while (result === dbosNull && attemptNum++ < (maxAttempts ?? 3)) {
-          // Every delay, the first included, is capped at maxIntervalSeconds.
-          const delaySeconds = retryDelaySeconds(intervalSeconds, backoffRate, maxIntervalSeconds, attemptNum - 1);
-          // Outside the try so cancellation stops the retries; the replay read already checked before the first attempt
-          if (attemptNum > 1) {
-            await this.systemDatabase.checkIfCanceled(wfid).catch(endSpanAndRethrow);
-            // The workflow is not cancelled, so a fired signal reports a reversed cancel: give this attempt a fresh one
-            if (cancelWatch.cancelled) {
-              cancelWatch.release();
-              cancelWatch = this.systemDatabase.watchForCancellation(wfid);
+      // Check if this execution previously happened, returning its original result if it did.
+      const checkr = await this.systemDatabase.getOperationResultAndThrowIfCancelled(wfid, funcID);
+      if (checkr) {
+        if (checkr.functionName !== stepFnName) {
+          throw new DBOSUnexpectedStepError(wfid, funcID, stepFnName, checkr.functionName ?? '?');
+        }
+        const check = await DBOSExecutor.reviveResultOrError<R>(checkr, this.serializer);
+        span.setAttribute('cached', true);
+        span.setStatus({ code: SpanStatusCode.OK });
+        this.tracer.endSpan(span);
+        return check;
+      }
+
+      const maxAttempts = stepConfig.maxAttempts ?? 3;
+      const timeoutMS = stepConfig.timeoutMS;
+      let cancelWatch = this.systemDatabase.watchForCancellation(wfid);
+
+      // An attempt that fails after the cancel signal fired ends the workflow, unless a resume has since reversed the cancel.
+      const rethrowIfCancelled = async () => {
+        if (cancelWatch.cancelled) await this.systemDatabase.checkIfCanceled(wfid);
+      };
+
+      // Run a single attempt of the step function.
+      const invokeStepAttempt = (attemptNum: number | undefined): Promise<R> =>
+        this.#invokeStepAttempt(span, lctx, funcID, stepFn, stepFnName, clsInst, args, timeoutMS, {
+          maxAttempts,
+          currentAttempt: attemptNum,
+          getCancelSignal: () => cancelWatch.signal,
+        });
+
+      // Execute the step function.  If it throws an exception, retry with exponential backoff.
+      // After reaching the maximum number of retries, throw an DBOSError.
+      let result: R | DBOSNull = dbosNull;
+      let err: Error | DBOSNull = dbosNull;
+      const errors: Error[] = [];
+      try {
+        if (stepConfig.retriesAllowed) {
+          let attemptNum = 0;
+          const intervalSeconds: number = stepConfig.intervalSeconds ?? 1;
+          const backoffRate = stepConfig.backoffRate ?? 2;
+          const maxIntervalSeconds = stepConfig.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
+          this.#warnIfIntervalOverCap(stepConfig);
+          while (result === dbosNull && attemptNum++ < (maxAttempts ?? 3)) {
+            // Every delay, the first included, is capped at maxIntervalSeconds.
+            const delaySeconds = retryDelaySeconds(intervalSeconds, backoffRate, maxIntervalSeconds, attemptNum - 1);
+            // Outside the try so cancellation stops the retries; the replay read already checked before the first attempt
+            if (attemptNum > 1) {
+              await this.systemDatabase.checkIfCanceled(wfid);
+              // The workflow is not cancelled, so a fired signal reports a reversed cancel: give this attempt a fresh one
+              if (cancelWatch.cancelled) {
+                cancelWatch.release();
+                cancelWatch = this.systemDatabase.watchForCancellation(wfid);
+              }
             }
-          }
-          try {
-            result = await invokeStepAttempt(attemptNum);
-          } catch (error) {
-            await rethrowIfCancelled();
-            // Lost ownership parks the workflow, and a cancelled workflow stops: neither is recorded or retried.
-            if (isUnrecordedStepError(error)) endSpanAndRethrow(error);
-            const e = error as Error;
-            if (stepConfig.shouldRetry) {
-              try {
-                const shouldRetry = await stepConfig.shouldRetry(e);
-                if (!shouldRetry) {
-                  err = e;
-                  this.logger.warn(`Non-retryable error in step. Attempt ${attemptNum} of ${maxAttempts}. ${e.stack}`);
+            try {
+              result = await invokeStepAttempt(attemptNum);
+            } catch (error) {
+              await rethrowIfCancelled();
+              // Lost ownership parks the workflow, and a cancelled workflow stops: neither is recorded or retried.
+              if (isUnrecordedStepError(error)) throw error;
+              const e = error as Error;
+              if (stepConfig.shouldRetry) {
+                try {
+                  const shouldRetry = await stepConfig.shouldRetry(e);
+                  if (!shouldRetry) {
+                    err = e;
+                    this.logger.warn(
+                      `Non-retryable error in step. Attempt ${attemptNum} of ${maxAttempts}. ${e.stack}`,
+                    );
+                    span.addEvent(
+                      `Step attempt ${attemptNum + 1} failed`,
+                      { retryIntervalSeconds: delaySeconds, error: e.message, shouldRetry: false },
+                      performance.now(),
+                    );
+                    break;
+                  }
+                } catch (retryError) {
+                  err = retryError as Error;
+                  this.logger.warn(
+                    `Step retry predicate failed. Attempt ${attemptNum} of ${maxAttempts}. ${(err as Error).stack}`,
+                  );
                   span.addEvent(
-                    `Step attempt ${attemptNum + 1} failed`,
-                    { retryIntervalSeconds: delaySeconds, error: e.message, shouldRetry: false },
+                    `Step retry predicate failed after attempt ${attemptNum + 1}`,
+                    { error: e.message, shouldRetryError: (err as Error).message },
                     performance.now(),
                   );
                   break;
                 }
-              } catch (retryError) {
-                err = retryError as Error;
-                this.logger.warn(
-                  `Step retry predicate failed. Attempt ${attemptNum} of ${maxAttempts}. ${(err as Error).stack}`,
-                );
-                span.addEvent(
-                  `Step retry predicate failed after attempt ${attemptNum + 1}`,
-                  { error: e.message, shouldRetryError: (err as Error).message },
-                  performance.now(),
-                );
-                break;
               }
-            }
-            errors.push(e);
-            this.logger.warn(
-              `Error in step being automatically retried. Attempt ${attemptNum} of ${maxAttempts}. ${e.stack}`,
-            );
-            span.addEvent(
-              `Step attempt ${attemptNum + 1} failed`,
-              { retryIntervalSeconds: delaySeconds, error: (error as Error).message },
-              performance.now(),
-            );
-            if (attemptNum < maxAttempts) {
-              if (!isSchedulableDelay(delaySeconds))
-                endSpanAndRethrow(this.#unschedulableDelay(stepFnName, delaySeconds));
-              // A timer fires after at most sleepConfig.maxTimeoutMS, so a longer delay waits in chunks.
-              for (let remainingMS = delaySeconds * 1000; remainingMS > 0; remainingMS -= sleepConfig.maxTimeoutMS) {
-                await sleepms(Math.min(remainingMS, sleepConfig.maxTimeoutMS));
+              errors.push(e);
+              this.logger.warn(
+                `Error in step being automatically retried. Attempt ${attemptNum} of ${maxAttempts}. ${e.stack}`,
+              );
+              span.addEvent(
+                `Step attempt ${attemptNum + 1} failed`,
+                { retryIntervalSeconds: delaySeconds, error: (error as Error).message },
+                performance.now(),
+              );
+              if (attemptNum < maxAttempts) {
+                if (!isSchedulableDelay(delaySeconds)) throw this.#unschedulableDelay(stepFnName, delaySeconds);
+                // A timer fires after at most sleepConfig.maxTimeoutMS, so a longer delay waits in chunks.
+                for (let remainingMS = delaySeconds * 1000; remainingMS > 0; remainingMS -= sleepConfig.maxTimeoutMS) {
+                  await sleepms(Math.min(remainingMS, sleepConfig.maxTimeoutMS));
+                }
               }
             }
           }
+        } else {
+          try {
+            result = await invokeStepAttempt(undefined);
+          } catch (error) {
+            await rethrowIfCancelled();
+            if (isUnrecordedStepError(error)) throw error;
+            err = error as Error;
+          }
         }
-      } else {
-        try {
-          result = await invokeStepAttempt(undefined);
-        } catch (error) {
-          await rethrowIfCancelled();
-          if (isUnrecordedStepError(error)) endSpanAndRethrow(error);
-          err = error as Error;
-        }
+      } finally {
+        cancelWatch.release();
       }
-    } finally {
-      cancelWatch.release();
-    }
 
-    // `result` can only be dbosNull when the step timed out
-    if (result === dbosNull) {
-      // Record the error, then throw it.
-      err = err === dbosNull ? new DBOSMaxStepRetriesError(stepFnName, maxAttempts, errors) : err;
-      const sererr = await serializeResErrorWithSerializer(err as Error, this.serializer, this.serializer.name());
-      await this.systemDatabase.recordOperationResult(wfid, funcID, stepFnName, true, startTime, Date.now(), {
-        error: sererr.serializedValue,
-        serialization: sererr.serialization,
-      });
-      span.setStatus({ code: SpanStatusCode.ERROR, message: (err as Error).message });
+      // `result` can only be dbosNull when the step timed out
+      if (result === dbosNull) {
+        // Record the error, then throw it.
+        err = err === dbosNull ? new DBOSMaxStepRetriesError(stepFnName, maxAttempts, errors) : err;
+        const sererr = await serializeResErrorWithSerializer(err as Error, this.serializer, this.serializer.name());
+        await this.systemDatabase.recordOperationResult(wfid, funcID, stepFnName, true, startTime, Date.now(), {
+          error: sererr.serializedValue,
+          serialization: sererr.serialization,
+        });
+        throw err as Error;
+      } else {
+        // Record the execution and return.
+        const funcResult = await serializeFunctionInputOutput(result, [stepFnName, '<result>'], this.serializer);
+        await this.systemDatabase.recordOperationResult(wfid, funcID, stepFnName, true, startTime, Date.now(), {
+          output: funcResult.stringified,
+          serialization: funcResult.sername,
+        });
+        span.setStatus({ code: SpanStatusCode.OK });
+        this.tracer.endSpan(span);
+        return funcResult.deserialized as R;
+      }
+    } catch (e) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message: e instanceof Error ? e.message : String(e) });
       this.tracer.endSpan(span);
-      throw err as Error;
-    } else {
-      // Record the execution and return.
-      const funcResult = await serializeFunctionInputOutput(result, [stepFnName, '<result>'], this.serializer);
-      await this.systemDatabase.recordOperationResult(wfid, funcID, stepFnName, true, startTime, Date.now(), {
-        output: funcResult.stringified,
-        serialization: funcResult.sername,
-      });
-      span.setStatus({ code: SpanStatusCode.OK });
-      this.tracer.endSpan(span);
-      return funcResult.deserialized as R;
+      throw e;
     }
   }
 

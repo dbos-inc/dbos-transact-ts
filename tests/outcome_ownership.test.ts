@@ -5,7 +5,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-tr
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 
 import { DBOS, StatusString } from '../src';
-import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
+import { DBOSConfig, DBOSExecutor, OperationType } from '../src/dbos-executor';
 import {
   DBOSAwaitedWorkflowCancelledError,
   DBOSMaxRecoveryAttemptsExceededError,
@@ -508,7 +508,11 @@ describeUnlessSharded('workflow-outcome-ownership-spans', () => {
   });
 
   function workflowSpan(workflowID: string) {
-    return memoryExporter.getFinishedSpans().find((s) => s.attributes['operationUUID'] === workflowID);
+    return memoryExporter
+      .getFinishedSpans()
+      .find(
+        (s) => s.attributes['operationUUID'] === workflowID && s.attributes['operationType'] === OperationType.WORKFLOW,
+      );
   }
 
   test('adopted-success-sets-span-ok-and-cached', async () => {
